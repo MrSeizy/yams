@@ -9,17 +9,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-08
+
+Bounded repository context and store, service, and retrieval hardening
+([full release notes](docs/release/notes/v0.5.0.md)).
+
 ### Added
 
 - `yams brief [SLUG ...] [--max-bytes N] [--json]` builds bounded context from
   repository pages without a model, index, or service. Metadata and summaries
   receive space before whole bodies; historical pages require explicit selection.
 - Capability contract `context_brief: 1` advertises bounded context.
+- `yams --index` now surfaces corpus discovery notes in `discovery_notes` and
+  includes them in `note_count`.
 
 ### Fixed
 
 - Default installs (when `YAMS_HOME` is unset) now resolve `discovery_home` to
   `$HOME` for private memory discovery.
+- Hardened read-only WAL vector opening (`open_vectors_for_search`), symlink
+  refusal in `yams-store` and `yams-wiki` preflight, socket `FD_CLOEXEC` and
+  bounded connects, service wire-operation validation, cosine clamping in
+  `dense_rank`, and terminal output sanitization.
 
 ## [0.4.0] — 2026-11-05
 
@@ -141,7 +152,8 @@ First public release ([full release notes](docs/release/notes/v0.1.0.md)).
   macOS 14+ on Apple Silicon, with a tarball, `SHA256SUMS`, and a
   CycloneDX SBOM attached to the release.
 
-[Unreleased]: https://github.com/MrSeizy/yams/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/MrSeizy/yams/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/MrSeizy/yams/releases/tag/v0.5.0
 [0.4.0]: https://github.com/MrSeizy/yams/releases/tag/v0.4.0
 [0.3.0]: https://github.com/MrSeizy/yams/releases/tag/v0.3.0
 [0.2.1]: https://github.com/MrSeizy/yams/releases/tag/v0.2.1
