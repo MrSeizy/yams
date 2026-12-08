@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, Stat};
 use rustix::io::Errno;
 
 use super::inspect::capture_repository;
@@ -27,11 +27,7 @@ use crate::{
 
 const DIRECTORY_MODE: u32 = 0o755;
 const FILE_MODE: u32 = 0o644;
-const CLEANUP_DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
+use yams_fs::DIRECTORY_FLAGS as CLEANUP_DIRECTORY_FLAGS;
 const CANDIDATE_NAME_ATTEMPTS: u32 = 64;
 static CANDIDATE_NAME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1406,6 +1402,11 @@ pub(crate) fn validate_owned_candidate(
             "candidate AGENTS.md does not contain the canonical policy".to_owned(),
         ));
     }
+    if desired_file(desired, ".agents/memory/.gitignore")? != crate::MEMORY_GITIGNORE.as_bytes() {
+        return Err(InitError::Candidate(
+            "candidate memory gitignore differs from the embedded lock-ignore file".to_owned(),
+        ));
+    }
     match mode {
         InitMode::Minimal => {
             let source =
@@ -1422,14 +1423,6 @@ pub(crate) fn validate_owned_candidate(
             }
         }
         InitMode::Full => {
-            if desired_file(desired, ".agents/memory/.gitignore")?
-                != crate::MEMORY_GITIGNORE.as_bytes()
-            {
-                return Err(InitError::Candidate(
-                    "candidate memory gitignore differs from the embedded lock-ignore file"
-                        .to_owned(),
-                ));
-            }
             if desired_file(desired, ".agents/memory/SCHEMA.md")? != SCHEMA.as_bytes() {
                 return Err(InitError::Candidate(
                     "candidate SCHEMA.md differs from the embedded schema".to_owned(),

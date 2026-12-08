@@ -2856,7 +2856,6 @@ dependencies = [
  "assert_cmd",
  "chrono",
  "clap",
- "rusqlite",
  "rustix",
  "ryu",
  "serde",
@@ -2868,6 +2867,7 @@ dependencies = [
  "yams-core",
  "yams-embed",
  "yams-protocol",
+ "yams-runtime",
  "yams-store",
  "yams-wiki",
 ]
@@ -2881,6 +2881,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-general-category",
+ "yams-fs",
 ]
 
 [[package]]
@@ -2894,6 +2895,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "yams-embed",
+ "yams-fs",
 ]
 
 [[package]]
@@ -2937,6 +2939,7 @@ dependencies = [
  "yams-cli",
  "yams-core",
  "yams-embed",
+ "yams-fs",
  "yams-protocol",
  "yams-runtime",
  "yams-store",
@@ -2975,6 +2978,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "yams-core",
+ "yams-fs",
 ]
 
 [[package]]

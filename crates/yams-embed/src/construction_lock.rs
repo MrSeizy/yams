@@ -6,24 +6,17 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, Stat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use thiserror::Error;
 
+use yams_fs::{
+    CREATE_FILE_FLAGS as CREATE_LOCK_FLAGS, DIRECTORY_FLAGS,
+    EXISTING_FILE_FLAGS as EXISTING_LOCK_FLAGS, Identity,
+};
+
 const SLOT_NAMES: [&str; 2] = [".yams-model-load-0.lock", ".yams-model-load-1.lock"];
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const EXISTING_LOCK_FLAGS: OFlags = OFlags::RDWR
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
-const CREATE_LOCK_FLAGS: OFlags = EXISTING_LOCK_FLAGS
-    .union(OFlags::CREATE)
-    .union(OFlags::EXCL);
 
 /// Monotonic timing policy for acquiring one of the two model-load slots.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -217,22 +210,6 @@ impl ConstructionLease {
 impl Drop for ConstructionLease {
     fn drop(&mut self) {
         let _ = rfs::flock(&self.lock_fd, FlockOperation::Unlock);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    device: u64,
-    inode: u64,
-}
-
-impl Identity {
-    #[allow(clippy::unnecessary_cast)]
-    fn from_stat(stat: &Stat) -> Self {
-        Self {
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
-        }
     }
 }
 

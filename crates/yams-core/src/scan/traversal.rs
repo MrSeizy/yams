@@ -7,7 +7,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, Stat};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -17,15 +17,7 @@ use super::{
 use crate::corpus::NodeIdentity;
 use crate::{Corpus, CorpusKind};
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
+use yams_fs::{DIRECTORY_FLAGS, READ_ONLY_FILE_FLAGS as FILE_FLAGS};
 
 pub(super) fn scan_with_hooks(corpora: &[Corpus], hooks: &mut dyn ScanHooks) -> ScanReport {
     let mut report = ScanReport::default();
@@ -1280,7 +1272,7 @@ impl PinnedRoot {
             .enumerate()
             .all(|(index, component)| {
                 node_state(&component.fd).is_ok_and(|current| {
-                    if index == 0 {
+                    if index + 1 < self.components.len() {
                         same_identity_and_type(&current, &component.start)
                     } else {
                         current == component.start

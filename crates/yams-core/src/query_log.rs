@@ -16,11 +16,8 @@ pub const MAX_PROJECT_BYTES: usize = 16 << 10;
 const MAX_TIMESTAMP_BYTES: usize = 64;
 const MAX_RECORD_BYTES: usize = 64 << 10;
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
+use yams_fs::{DIRECTORY_FLAGS, Identity, owner_id};
+
 const LOG_FLAGS: OFlags = OFlags::WRONLY
     .union(OFlags::APPEND)
     .union(OFlags::CLOEXEC)
@@ -190,11 +187,16 @@ fn append_existing(
     expected_uid: u32,
     runtime: &mut impl Runtime,
 ) -> Result<(), AppendError> {
-    let parent = path.parent().ok_or(AppendError::Unsafe)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => return Err(AppendError::Unsafe),
+    };
     let name = path.file_name().ok_or(AppendError::Unsafe)?;
     let directory = match rfs::open(parent, DIRECTORY_FLAGS, Mode::empty()) {
         Ok(directory) => directory,
         Err(Errno::NOENT) => return Err(AppendError::Missing),
+        Err(Errno::LOOP) => return Err(AppendError::Unsafe),
         Err(_) => return Err(AppendError::Io),
     };
 
@@ -256,14 +258,15 @@ fn validate_log_state(stat: &Stat, expected_uid: u32) -> Result<(), AppendError>
     Ok(())
 }
 
-#[allow(clippy::unnecessary_cast)]
-fn owner_id(stat: &Stat) -> u32 {
-    stat.st_uid as u32
-}
-
 fn is_lexically_canonical(path: &Path) -> bool {
-    path.components()
-        .all(|component| !matches!(component, Component::CurDir | Component::ParentDir))
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        if matches!(component, Component::CurDir | Component::ParentDir) {
+            return false;
+        }
+        normalized.push(component.as_os_str());
+    }
+    normalized.as_os_str() == path.as_os_str()
 }
 
 fn is_utc_millisecond_timestamp(timestamp: &str) -> bool {
@@ -428,22 +431,6 @@ fn push_optional_number(output: &mut String, value: Option<f64>) {
         output.push_str(&value.to_string());
     } else {
         output.push_str("null");
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    device: u128,
-    inode: u128,
-}
-
-impl Identity {
-    #[allow(clippy::unnecessary_cast)]
-    fn from_stat(stat: &Stat) -> Self {
-        Self {
-            device: stat.st_dev as u128,
-            inode: stat.st_ino as u128,
-        }
     }
 }
 

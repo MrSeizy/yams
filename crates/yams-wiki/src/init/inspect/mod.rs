@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, Stat};
 use rustix::io::Errno;
 use rustix::process::getuid;
 
@@ -32,15 +32,7 @@ const BASE_PATHS: [&str; 9] = [
     ".agents/memory/pages",
     RUNTIME_LOCK_PATH,
 ];
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
+use yams_fs::{DIRECTORY_FLAGS, READ_ONLY_FILE_FLAGS as FILE_FLAGS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NodeState {

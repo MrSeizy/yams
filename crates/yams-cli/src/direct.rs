@@ -57,7 +57,8 @@ pub(crate) fn model_preflight(
         | DirectOperation::Projects
         | DirectOperation::Stats
         | DirectOperation::Gc
-        | DirectOperation::Write => {}
+        | DirectOperation::Write
+        | DirectOperation::Brief => {}
     }
     Ok(())
 }
@@ -65,7 +66,7 @@ pub(crate) fn model_preflight(
 pub(crate) fn dispatch(
     request: DirectRequest,
     layout: &RuntimeLayout,
-    environment: &Environment,
+    _environment: &Environment,
     embedder: &mut dyn Embedder,
     when: &InvocationTime,
 ) -> DirectCompletion {
@@ -77,10 +78,11 @@ pub(crate) fn dispatch(
         return search_dispatch(request, layout, &home, embedder, when);
     }
     let result = match request.operation {
-        DirectOperation::Index => rebuild(&home, &request, layout, environment, embedder),
+        DirectOperation::Index => rebuild(&home, &request, layout, embedder),
         DirectOperation::Search
         | DirectOperation::All
         | DirectOperation::Write
+        | DirectOperation::Brief
         | DirectOperation::Projects
         | DirectOperation::Stats
         | DirectOperation::Gc => {
@@ -106,6 +108,7 @@ pub(crate) fn dispatch_management(
         DirectOperation::Search
         | DirectOperation::All
         | DirectOperation::Write
+        | DirectOperation::Brief
         | DirectOperation::Index => {
             return DirectCompletion::operational(format!(
                 "yams: {} is not a management operation",
@@ -362,11 +365,45 @@ fn search_project(
     embedder: &mut dyn Embedder,
     when: &InvocationTime,
 ) -> Result<ProjectResult, DirectFailure> {
+    let mut cached_embedding = None;
+    search_project_cached(
+        request,
+        root,
+        query,
+        layout,
+        home,
+        embedder,
+        &mut cached_embedding,
+        when,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_project_cached(
+    request: &DirectRequest,
+    root: &Path,
+    query: &str,
+    layout: &RuntimeLayout,
+    home: &StoreHome,
+    embedder: &mut dyn Embedder,
+    cached_embedding: &mut Option<yams_embed::Embedding>,
+    when: &InvocationTime,
+) -> Result<ProjectResult, DirectFailure> {
     retry_transient_store(|| {
-        search_project_once(request, root, query, layout, home, embedder, when)
+        search_project_once(
+            request,
+            root,
+            query,
+            layout,
+            home,
+            embedder,
+            cached_embedding,
+            when,
+        )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_project_once(
     request: &DirectRequest,
     root: &Path,
@@ -374,6 +411,7 @@ fn search_project_once(
     layout: &RuntimeLayout,
     home: &StoreHome,
     embedder: &mut dyn Embedder,
+    cached_embedding: &mut Option<yams_embed::Embedding>,
     when: &InvocationTime,
 ) -> Result<ProjectResult, DirectFailure> {
     let path = home.project_path(root)?;
@@ -382,12 +420,17 @@ fn search_project_once(
     let scheme = snapshot
         .scheme()
         .ok_or_else(|| DirectFailure::Other("project index has no embedding scheme".to_owned()))?;
-    let query_embedding = embedder
-        .embed_query(query)
-        .map_err(|error| DirectFailure::Other(error.to_string()))?;
+    let query_embedding = match cached_embedding {
+        Some(embedding) => embedding,
+        None => {
+            let computed = embedder
+                .embed_query(query)
+                .map_err(|error| DirectFailure::Other(error.to_string()))?;
+            cached_embedding.insert(computed)
+        }
+    };
     let cache = VectorCache::open_for_search(home)?;
-    let dense =
-        snapshot.dense_candidates(&cache, &query_embedding, scheme, embedder.signature())?;
+    let dense = snapshot.dense_candidates(&cache, query_embedding, scheme, embedder.signature())?;
     let dense = dense
         .iter()
         .map(|candidate| candidate.as_candidate())
@@ -444,9 +487,25 @@ fn all_projects(
     when: &InvocationTime,
 ) -> Result<Vec<ProjectSearchResponse>, DirectFailure> {
     let inventory = load_project_inventory(home, Some(&layout.cwd))?;
+    if !inventory.unreadable.is_empty() {
+        return Err(DirectFailure::Other(format!(
+            "all-project search requires a complete project inventory; unreadable paths: {:?}",
+            inventory.unreadable
+        )));
+    }
+    let mut cached_embedding = None;
     let mut groups = Vec::new();
     for project in inventory.projects {
-        let result = search_project(request, &project.root, query, layout, home, embedder, when)?;
+        let result = search_project_cached(
+            request,
+            &project.root,
+            query,
+            layout,
+            home,
+            embedder,
+            &mut cached_embedding,
+            when,
+        )?;
         groups.push(ProjectSearchResponse {
             project: project.root.to_string_lossy().into_owned(),
             hits: result.response.hits,
@@ -626,21 +685,20 @@ fn rebuild(
     home: &StoreHome,
     request: &DirectRequest,
     layout: &RuntimeLayout,
-    environment: &Environment,
     embedder: &mut dyn Embedder,
 ) -> Result<serde_json::Value, Fault> {
     let root = request
         .project
         .as_deref()
         .ok_or_else(|| Fault::other("a project is required"))?;
-    let known_roots = project_inventory(home, Some(root))
+    let known_roots = load_project_inventory(home, Some(root))
         .map_err(|error| Fault::from_management(&error))?
         .projects
         .into_iter()
         .map(|project| project.root)
         .collect();
     let discovery = Discovery {
-        home: environment.home().map(Path::new).map(Path::to_path_buf),
+        home: Some(layout.discovery_home.clone()),
         override_dirs: match &layout.corpus_dirs {
             crate::ResolvedDirsOverride::NonEmpty(paths) => paths.clone(),
             _ => Vec::new(),
@@ -652,6 +710,17 @@ fn rebuild(
     let scan = scan_corpora(&report.corpora);
     let sync =
         reindex(home, root, &scan, embedder).map_err(|error| Fault::from_management(&error))?;
+    let discovery_notes = report
+        .notes
+        .iter()
+        .map(|note| {
+            serde_json::json!({
+                "path": note.path,
+                "kind": format!("{:?}", note.kind),
+                "detail": note.detail,
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(serde_json::json!({
         "ok": true,
         "operation": "index",
@@ -659,7 +728,8 @@ fn rebuild(
         "removed": sync.removed,
         "embedded": sync.embedded,
         "generation": sync.generation,
-        "note_count": sync.notes.len(),
+        "note_count": sync.notes.len() + report.notes.len(),
+        "discovery_notes": discovery_notes,
     }))
 }
 
@@ -674,7 +744,9 @@ fn collect(home: &StoreHome, request: &DirectRequest) -> Result<serde_json::Valu
 }
 
 fn format_text(value: &serde_json::Value) -> String {
-    serde_json::to_string_pretty(value).expect("management response serializes") + "\n"
+    let pretty =
+        serde_json::to_string_pretty(value).expect("management response serializes") + "\n";
+    yams_core::sanitize_terminal(&pretty, yams_core::TerminalText::Multiline).into_owned()
 }
 
 #[cfg(test)]

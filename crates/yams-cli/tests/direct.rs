@@ -690,3 +690,54 @@ fn direct_and_all_search_follow_supersession_at_limit_one_with_explanations() {
         );
     }
 }
+
+#[test]
+fn direct_index_json_surfaces_discovery_notes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let project = temporary.path().join("project");
+    let corpus_path = project.join(".agents/memory");
+    fs::create_dir_all(&corpus_path).unwrap();
+    fs::write(
+        corpus_path.join("alpha.md"),
+        "---\ntitle: Alpha\nstatus: current\n---\n\nalpha search evidence\n",
+    )
+    .unwrap();
+    let state = temporary.path().join("state");
+    let missing_override = temporary.path().join("no-such-corpus");
+
+    let mut embedder = UnitEmbed;
+    let completion = execute_direct_with_embedder(
+        ["yams", "--index", "--json"],
+        [
+            (OsString::from("YAMS_HOME"), state.into_os_string()),
+            (
+                OsString::from("YAMS_DIRS"),
+                missing_override.clone().into_os_string(),
+            ),
+        ],
+        &inputs(&project),
+        &[],
+        &when(),
+        &mut embedder,
+    );
+
+    assert_eq!(completion.exit_code, ExitCode::Ok, "{}", completion.stderr);
+    let body: serde_json::Value = serde_json::from_str(completion.stdout.trim()).unwrap();
+    assert_eq!(body["ok"], true);
+    let notes = body["discovery_notes"].as_array().unwrap();
+    assert!(
+        !notes.is_empty(),
+        "expected discovery notes for the missing override: {body}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note["path"].as_str().unwrap().contains("no-such-corpus")),
+        "{notes:?}"
+    );
+    assert_eq!(
+        body["note_count"].as_u64().unwrap(),
+        notes.len() as u64,
+        "{body}"
+    );
+}

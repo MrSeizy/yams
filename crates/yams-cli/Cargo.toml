@@ -13,15 +13,15 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-chrono = "0.4.45"
+chrono.workspace = true
 yams-core = { path = "../yams-core" }
 yams-protocol = { path = "../yams-protocol" }
+yams-runtime = { path = "../yams-runtime" }
 yams-embed = { path = "../yams-embed" }
 yams-store = { path = "../yams-store" }
 yams-wiki = { path = "../yams-wiki" }
 rustix.workspace = true
 ryu = "=1.0.23"
-rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 unicode-general-category.workspace = true

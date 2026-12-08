@@ -9,6 +9,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `yams brief [SLUG ...] [--max-bytes N] [--json]` builds bounded context from
+  repository pages without a model, index, or service. Metadata and summaries
+  receive space before whole bodies; historical pages require explicit selection.
+- Capability contract `context_brief: 1` advertises bounded context.
+
+### Fixed
+
+- Default installs (when `YAMS_HOME` is unset) now resolve `discovery_home` to
+  `$HOME` for private memory discovery.
+
 ## [0.4.0] — 2026-11-05
 
 Advisory memory health and safer identifier retrieval

@@ -415,18 +415,25 @@ impl VectorCache {
             let mut statement = self.connection.prepare(&sql).map_err(|source| {
                 classify_sql("prepare requested vector load", &self.path, source)
             })?;
-            let rows = statement
-                .query_map(params_from_iter(&encoded), |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                    ))
-                })
+            let mut rows = statement
+                .query(params_from_iter(&encoded))
                 .map_err(|source| classify_sql("query requested vectors", &self.path, source))?;
-            for row in rows {
-                let (encoded_key, model_signature, dimensions, bytes) = row
+            while let Some(row) = rows
+                .next()
+                .map_err(|source| classify_sql("read requested vector", &self.path, source))?
+            {
+                let encoded_key: String = row
+                    .get(0)
+                    .map_err(|source| classify_sql("read requested vector", &self.path, source))?;
+                let model_signature: String = row
+                    .get(1)
+                    .map_err(|source| classify_sql("read requested vector", &self.path, source))?;
+                let dimensions: i64 = row
+                    .get(2)
+                    .map_err(|source| classify_sql("read requested vector", &self.path, source))?;
+                let bytes = row
+                    .get_ref(3)
+                    .and_then(|value| value.as_bytes().map_err(Into::into))
                     .map_err(|source| classify_sql("read requested vector", &self.path, source))?;
                 let key = encoded_key
                     .parse()
@@ -441,7 +448,7 @@ impl VectorCache {
                     return Err(VectorError::InvalidStoredModelSignature { key });
                 }
                 let dimensions = checked_stored_dimensions(key, dimensions)?;
-                let embedding = Embedding::from_le_bytes(&bytes, dimensions)
+                let embedding = Embedding::from_le_bytes(bytes, dimensions)
                     .map_err(|source| VectorError::InvalidStoredEmbedding { key, source })?;
                 let cached = CachedVector {
                     key,
@@ -510,16 +517,21 @@ impl VectorCache {
         };
 
         let mut report = SweepReport::default();
-        for key in stored {
-            if !initial.contains(&key) || referenced.contains(&key) {
-                report.kept += 1;
-            } else {
-                let removed = transaction
-                    .execute("DELETE FROM vectors WHERE hash = ?1", [key.to_string()])
-                    .map_err(|source| {
+        {
+            let mut delete = transaction
+                .prepare("DELETE FROM vectors WHERE hash = ?1")
+                .map_err(|source| {
+                    classify_sql("prepare vector sweep delete", &self.path, source)
+                })?;
+            for key in stored {
+                if !initial.contains(&key) || referenced.contains(&key) {
+                    report.kept += 1;
+                } else {
+                    let removed = delete.execute([key.to_string()]).map_err(|source| {
                         classify_sql("delete unreferenced vector", &self.path, source)
                     })?;
-                report.removed += removed;
+                    report.removed += removed;
+                }
             }
         }
         lease.revalidate()?;

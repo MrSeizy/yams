@@ -141,7 +141,9 @@ impl Fault {
         if json {
             DirectCompletion::classified_failure(self)
         } else {
-            DirectCompletion::operational(self.message)
+            let mut completion = DirectCompletion::operational(self.message);
+            completion.exit_code = self.exit_code;
+            completion
         }
     }
 }

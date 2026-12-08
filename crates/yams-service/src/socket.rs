@@ -3,21 +3,24 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
 use rustix::process::{geteuid, umask};
 use thiserror::Error;
 
 const PRIVATE_SOCKET_MODE: u32 = 0o600;
 const PRIVATE_ANCESTOR_FORBIDDEN_BITS: u32 = 0o022;
-const DIRECTORY_OPEN_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NONBLOCK);
+const SOCKET_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+use yams_fs::DIRECTORY_FLAGS as DIRECTORY_OPEN_FLAGS;
 
 static UMASK_BIND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -239,13 +242,7 @@ pub fn prepare_default_runtime_dir(dir: &Path) -> Result<(), SocketError> {
             "the default runtime directory has unsafe ownership or identity",
         ));
     }
-    let by_fd = DefaultRuntimeMetadata::from_stat(&fs::fstat(&dir_fd)?);
-    let by_name = DefaultRuntimeMetadata::from_stat(&fs::statat(
-        &parent_fd,
-        &name,
-        AtFlags::SYMLINK_NOFOLLOW,
-    )?);
-    if !default_runtime_dir_is_safe(by_fd, by_name, effective_uid) {
+    if !default_runtime_dir_is_safe(opened_by_fd, opened_by_name, effective_uid) {
         return Err(unsafe_path(
             &dir,
             "the default runtime directory has unsafe ownership, mode, or identity",
@@ -428,7 +425,7 @@ fn lock_parent(path: &Path) -> Result<LockedParent, SocketError> {
         .ok_or_else(|| SocketError::InvalidPath(path.display().to_string()))?
         .to_owned();
     let fd = open_safe_parent(parent, &path)?;
-    rustix::fs::flock(&fd, FlockOperation::LockExclusive)?;
+    flock_exclusive_bounded(&fd)?;
     let locked = LockedParent {
         fd,
         path,
@@ -458,7 +455,7 @@ fn lock_prepared_default_parent(path: &Path) -> Result<LockedParent, SocketError
     })?;
     let path = validate_path(&parent.join(&name))?;
     let fd = open_safe_parent_with_policy(&parent, &path, AncestorPolicy::AllowStickyShared)?;
-    rustix::fs::flock(&fd, FlockOperation::LockExclusive)?;
+    flock_exclusive_bounded(&fd)?;
     let locked = LockedParent {
         fd,
         path,
@@ -639,14 +636,9 @@ fn prepare_existing(locked: &LockedParent) -> Result<(), SocketError> {
         ));
     }
 
-    match UnixStream::connect(&locked.path) {
-        Ok(_) => return Err(SocketError::AlreadyRunning(locked.path.clone())),
-        Err(error)
-            if error.kind() == io::ErrorKind::ConnectionRefused
-                || error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(SocketError::Io(error));
-        }
+    match probe_existing_socket(&locked.path)? {
+        SocketProbe::Live => return Err(SocketError::AlreadyRunning(locked.path.clone())),
+        SocketProbe::StaleOrAbsent => {}
     }
     let current = match stat_entry(locked) {
         Ok(identity) => identity,
@@ -657,6 +649,81 @@ fn prepare_existing(locked: &LockedParent) -> Result<(), SocketError> {
         return Err(SocketError::IdentityChanged(locked.path.clone()));
     }
     remove_if_identity(locked, current)
+}
+
+fn flock_exclusive_bounded(fd: &OwnedFd) -> Result<(), SocketError> {
+    let deadline = Instant::now() + SOCKET_LOCK_TIMEOUT;
+    loop {
+        match rustix::fs::flock(fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(Errno::WOULDBLOCK) => {
+                if Instant::now() >= deadline {
+                    return Err(SocketError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out acquiring socket parent directory lock",
+                    )));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(SocketError::Io(io::Error::from(error))),
+        }
+    }
+}
+
+enum SocketProbe {
+    Live,
+    StaleOrAbsent,
+}
+
+fn probe_existing_socket(path: &Path) -> Result<SocketProbe, SocketError> {
+    let address = SocketAddrUnix::new(path).map_err(|error| SocketError::Io(error.into()))?;
+    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+        .map_err(|error| SocketError::Io(error.into()))?;
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)
+        .map_err(|error| SocketError::Io(error.into()))?;
+    rustix::io::ioctl_fionbio(&socket, true).map_err(|error| SocketError::Io(error.into()))?;
+    match rustix::net::connect(&socket, &address) {
+        Ok(()) => Ok(SocketProbe::Live),
+        Err(Errno::CONNREFUSED | Errno::NOENT) => Ok(SocketProbe::StaleOrAbsent),
+        Err(Errno::INPROGRESS | Errno::WOULDBLOCK) => {
+            let deadline = Instant::now() + SOCKET_PROBE_TIMEOUT;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(SocketError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out probing existing service socket",
+                    )));
+                }
+                let timeout = Timespec {
+                    tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
+                    tv_nsec: remaining.subsec_nanos().into(),
+                };
+                let mut descriptors = [PollFd::new(&socket, PollFlags::OUT)];
+                match poll(&mut descriptors, Some(&timeout)) {
+                    Ok(0) => {
+                        return Err(SocketError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out probing existing service socket",
+                        )));
+                    }
+                    Ok(_) => match rustix::net::sockopt::socket_error(&socket) {
+                        Ok(Ok(())) => return Ok(SocketProbe::Live),
+                        Ok(Err(Errno::CONNREFUSED | Errno::NOENT)) => {
+                            return Ok(SocketProbe::StaleOrAbsent);
+                        }
+                        Ok(Err(error)) | Err(error) => {
+                            return Err(SocketError::Io(io::Error::from(error)));
+                        }
+                    },
+                    Err(Errno::INTR) => {}
+                    Err(error) => return Err(SocketError::Io(io::Error::from(error))),
+                }
+            }
+        }
+        Err(error) => Err(SocketError::Io(error.into())),
+    }
 }
 
 fn remove_if_identity(locked: &LockedParent, expected: EntryIdentity) -> Result<(), SocketError> {

@@ -1,6 +1,7 @@
 //! Direct Yams command-line parsing and runtime configuration.
 
 mod args;
+mod brief;
 #[cfg(not(feature = "test-support"))]
 mod client;
 #[cfg(feature = "test-support")]
@@ -69,6 +70,7 @@ fn prepare_resolved(
     if matches!(
         request.operation,
         DirectOperation::Search
+            | DirectOperation::Brief
             | DirectOperation::Write
             | DirectOperation::Index
             | DirectOperation::Stats
@@ -79,6 +81,22 @@ fn prepare_resolved(
         );
     }
     Ok((request, environment, layout))
+}
+
+fn prepare_repo_local(
+    mut request: DirectRequest,
+    inputs: &RuntimeInputs,
+) -> Result<DirectRequest, DirectCompletion> {
+    let write = request.operation == DirectOperation::Write;
+    request.project = Some(
+        layout::resolve_project_path(request.project.as_deref(), inputs)
+            .map_err(|error| DirectCompletion::configuration(error.to_string(), write))?,
+    );
+    Ok(request)
+}
+
+fn is_repo_local(operation: DirectOperation) -> bool {
+    matches!(operation, DirectOperation::Brief | DirectOperation::Write)
 }
 
 /// Parse, resolve, and execute one direct request with injected input and
@@ -101,11 +119,23 @@ where
     K: Into<OsString>,
     V: Into<OsString>,
 {
-    let completion = match prepare_direct(arguments, variables, inputs) {
-        Ok((request, environment, layout)) => {
-            dispatch_direct(request, stdin, when, Some((&environment, &layout)), None)
+    let request = match parse_direct_request(arguments) {
+        ParseOutcome::Request(request) => request,
+        ParseOutcome::Completion(completion) => return bound_direct_completion(completion),
+    };
+    let completion = if is_repo_local(request.operation) {
+        match prepare_repo_local(request, inputs) {
+            Ok(request) => dispatch_direct(request, stdin, when, None, None),
+            Err(completion) => completion,
         }
-        Err(completion) => completion,
+    } else {
+        let environment = Environment::resolve(variables);
+        match prepare_resolved(request, environment, inputs) {
+            Ok((request, environment, layout)) => {
+                dispatch_direct(request, stdin, when, Some((&environment, &layout)), None)
+            }
+            Err(completion) => completion,
+        }
     };
     bound_direct_completion(completion)
 }
@@ -128,15 +158,27 @@ where
     K: Into<OsString>,
     V: Into<OsString>,
 {
-    let completion = match prepare_direct(arguments, variables, inputs) {
-        Ok((request, environment, layout)) => dispatch_direct(
-            request,
-            stdin,
-            when,
-            Some((&environment, &layout)),
-            Some(embedder),
-        ),
-        Err(completion) => completion,
+    let request = match parse_direct_request(arguments) {
+        ParseOutcome::Request(request) => request,
+        ParseOutcome::Completion(completion) => return bound_direct_completion(completion),
+    };
+    let completion = if is_repo_local(request.operation) {
+        match prepare_repo_local(request, inputs) {
+            Ok(request) => dispatch_direct(request, stdin, when, None, None),
+            Err(completion) => completion,
+        }
+    } else {
+        let environment = Environment::resolve(variables);
+        match prepare_resolved(request, environment, inputs) {
+            Ok((request, environment, layout)) => dispatch_direct(
+                request,
+                stdin,
+                when,
+                Some((&environment, &layout)),
+                Some(embedder),
+            ),
+            Err(completion) => completion,
+        }
     };
     bound_direct_completion(completion)
 }
@@ -203,17 +245,27 @@ fn direct_request_from_operation(
         OperationKind::Projects => DirectOperation::Projects,
         OperationKind::Gc => DirectOperation::Gc,
     };
+    let usage_error =
+        |message: String| DirectCompletion::usage(message, false, "fix the invocation and retry");
     let k = operation
         .k
         .parse::<usize>()
-        .map_err(|_| DirectCompletion::operational(format!("invalid -k '{}'", operation.k)))?;
+        .ok()
+        .filter(|value| *value >= 1)
+        .ok_or_else(|| usage_error(format!("-k must be 1 or greater; got {}", operation.k)))?;
     let min_score = operation
         .min_score
         .as_deref()
         .map(|value| {
-            value.parse::<f64>().map_err(|_| {
-                DirectCompletion::operational(format!("invalid --min-score '{value}'"))
-            })
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|parsed| parsed.is_finite() && (-1.0..=1.0).contains(parsed))
+                .ok_or_else(|| {
+                    usage_error(format!(
+                        "--min-score must be within [-1.0, 1.0], the range of a cosine similarity; got {value}"
+                    ))
+                })
         })
         .transpose()?;
     let max_gap = operation
@@ -222,10 +274,69 @@ fn direct_request_from_operation(
         .map(|value| {
             value
                 .parse::<f64>()
-                .map_err(|_| DirectCompletion::operational(format!("invalid --max-gap '{value}'")))
+                .ok()
+                .filter(|parsed| parsed.is_finite() && *parsed >= 0.0)
+                .ok_or_else(|| {
+                    usage_error(format!("--max-gap must be 0.0 or greater; got {value}"))
+                })
         })
         .transpose()?;
+    if operation.no_gate && !operation.explain && (min_score.is_some() || max_gap.is_some()) {
+        return Err(usage_error(
+            "--min-score/--max-gap do nothing with --no-gate: the gate does not run, so they can neither filter nor annotate. Add --explain to see what they would have done, or drop --no-gate to apply them."
+                .to_owned(),
+        ));
+    }
+    if operation.explain && kind == DirectOperation::All {
+        return Err(usage_error(
+            "--explain covers one project at a time: every project has its own gate baseline, so one verdict cannot describe them. Drop --all — with --project PATH to pick a different one."
+                .to_owned(),
+        ));
+    }
     let project = operation.project.map(PathBuf::from);
+    if project.is_some()
+        && matches!(
+            kind,
+            DirectOperation::All | DirectOperation::Projects | DirectOperation::Gc
+        )
+    {
+        return Err(usage_error(format!(
+            "--project is not valid with --{}",
+            match kind {
+                DirectOperation::All => "all",
+                DirectOperation::Projects => "projects",
+                DirectOperation::Gc => "gc",
+                _ => unreachable!("matched operations only"),
+            }
+        )));
+    }
+    let is_search = matches!(kind, DirectOperation::Search | DirectOperation::All);
+    if !is_search {
+        for (selected, name) in [
+            (operation.full, "--full"),
+            (operation.no_gate, "--no-gate"),
+            (operation.explain, "--explain"),
+            (min_score.is_some(), "--min-score"),
+            (max_gap.is_some(), "--max-gap"),
+            (operation.k != "5", "-k"),
+            (!operation.query.is_empty(), "query text"),
+        ] {
+            if selected {
+                return Err(usage_error(format!("{name} is only valid with search")));
+            }
+        }
+    }
+    if is_search
+        && operation
+            .query
+            .trim_matches(args::is_python_string_whitespace)
+            .is_empty()
+    {
+        return Err(usage_error(match kind {
+            DirectOperation::All => "--all needs a query".to_owned(),
+            _ => "empty query: nothing to search for".to_owned(),
+        }));
+    }
     let query = if operation.query.is_empty() {
         None
     } else {
@@ -243,6 +354,7 @@ fn direct_request_from_operation(
         explain: operation.explain,
         min_score,
         max_gap,
+        brief: None,
     })
 }
 
@@ -293,6 +405,9 @@ fn dispatch_direct(
     context: Option<(&Environment, &RuntimeLayout)>,
     embedder: Option<&mut dyn yams_embed::Embedder>,
 ) -> DirectCompletion {
+    if request.operation == DirectOperation::Brief {
+        return brief::execute(request);
+    }
     if request.operation == DirectOperation::Write {
         let project = request
             .project
@@ -346,24 +461,34 @@ pub fn process_main() -> ProcessExitCode {
             ));
         }
     };
-    let (request, environment, layout) = match prepare_resolved(request, environment, &inputs) {
-        Ok(prepared) => prepared,
-        Err(completion) => return emit(completion),
-    };
-    if let DirsOverride::SetEmpty { variable } = environment.dirs_override() {
-        eprintln!("yams: warning: {variable} is set but empty; using ordinary corpus discovery");
-    }
-    let completion = if write {
-        let mut stdin = io::stdin().lock().take(yams_core::MAX_FILE_BYTES + 1);
-        let mut input = Vec::new();
-        if let Err(error) = stdin.read_to_end(&mut input) {
-            return emit(DirectCompletion::operational_for_mode(
-                format!("could not read stdin: {error}"),
-                true,
-            ));
+    let completion = if is_repo_local(request.operation) {
+        let request = match prepare_repo_local(request, &inputs) {
+            Ok(prepared) => prepared,
+            Err(completion) => return emit(completion),
+        };
+        if request.operation == DirectOperation::Brief {
+            dispatch_direct(request, &[], &when, None, None)
+        } else {
+            let mut stdin = io::stdin().lock().take(yams_core::MAX_FILE_BYTES + 1);
+            let mut input = Vec::new();
+            if let Err(error) = stdin.read_to_end(&mut input) {
+                return emit(DirectCompletion::operational_for_mode(
+                    format!("could not read stdin: {error}"),
+                    true,
+                ));
+            }
+            dispatch_direct(request, &input, &when, None, None)
         }
-        dispatch_direct(request, &input, &when, None, None)
     } else {
+        let (request, environment, layout) = match prepare_resolved(request, environment, &inputs) {
+            Ok(prepared) => prepared,
+            Err(completion) => return emit(completion),
+        };
+        if let DirsOverride::SetEmpty { variable } = environment.dirs_override() {
+            eprintln!(
+                "yams: warning: {variable} is set but empty; using ordinary corpus discovery"
+            );
+        }
         if matches!(service_route(&environment), ServiceRoute::Service) {
             match client::try_service(&request, &layout) {
                 Some(Ok(completion)) => return emit(completion),
@@ -404,7 +529,7 @@ fn dispatch_direct_with_model(
             Some((environment, layout)),
             Some(&mut model),
         ),
-        Err(error) => DirectCompletion::operational(error.to_string()),
+        Err(error) => Fault::other(error.to_string()).into_completion(request.json),
     }
 }
 

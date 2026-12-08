@@ -10,7 +10,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, RenameFlags, Stat};
 use rustix::io::Errno;
 
 use super::inspect::capture_repository;
@@ -23,21 +23,9 @@ use super::{
     PAGE_TEMPLATE, SCHEMA, inspect_policy, sha256,
 };
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
-const CREATE_FLAGS: OFlags = OFlags::WRONLY
-    .union(OFlags::CREATE)
-    .union(OFlags::EXCL)
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
+use yams_fs::{
+    CREATE_WRITE_ONLY_FLAGS as CREATE_FLAGS, DIRECTORY_FLAGS, READ_ONLY_FILE_FLAGS as FILE_FLAGS,
+};
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Process-level classification kept separate from the serialized apply result.
@@ -549,7 +537,9 @@ fn apply_manifest_classified_with_hooks(
     if let Some(failure) = failure {
         if created_runtime_lock {
             if let Some(guard) = wiki_lock.take() {
-                let _ = rfs::unlinkat(guard.corpus_fd(), crate::LOCK_NAME, AtFlags::empty());
+                if guard.lock_name_matches_fd() {
+                    let _ = rfs::unlinkat(guard.corpus_fd(), crate::LOCK_NAME, AtFlags::empty());
+                }
                 drop(guard);
             }
             runtime_lock = initial_runtime_lock;
@@ -3232,7 +3222,7 @@ fn directory_temporary_residues(
         (
             ".agents/memory",
             &["pages"][..],
-            &["project-context.md", "SCHEMA.md", "INDEX.md"][..],
+            &[".gitignore", "project-context.md", "SCHEMA.md", "INDEX.md"][..],
         ),
         (".agents/memory/pages", &[][..], &["project-context.md"][..]),
     ] {

@@ -100,6 +100,20 @@ pub fn query_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn normalize_term(term: &str) -> String {
+    let mut normalized = String::with_capacity(term.len());
+    for character in term.chars() {
+        if is_identifier(character) {
+            for folded in character.to_lowercase() {
+                if is_identifier(folded) {
+                    normalized.push(folded);
+                }
+            }
+        }
+    }
+    normalized
+}
+
 /// Convert store-supplied chunk frequencies into normalized rarity weights.
 ///
 /// `matching_chunks` deliberately counts FTS rows, not pages. The store owns
@@ -126,11 +140,7 @@ pub fn term_weights(statistics: &SnippetStatistics) -> Result<Vec<WeightedTerm>,
             }
             let matching = frequency.matching_chunks as f64;
             Ok(WeightedTerm {
-                term: frequency
-                    .term
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .collect(),
+                term: normalize_term(&frequency.term),
                 weight: (total / (1.0 + matching)).ln_1p() / ceiling,
             })
         })
@@ -182,7 +192,7 @@ pub fn snippet(
 
     let head_score = window_score(head_start, head_end, &terms, &spans);
     let bar = head_score + gain;
-    let mut chosen = None;
+    let mut chosen: Option<(usize, usize)> = None;
     let mut chosen_score = head_score;
     for span in &spans {
         let span_width = span.end - span.start;
@@ -194,11 +204,14 @@ pub fn snippet(
         let candidate_score = window_score(start, end, &terms, &spans);
         if candidate_score > bar && candidate_score > chosen_score {
             chosen_score = candidate_score;
-            chosen = Some(make_snippet(&characters, start, end));
+            chosen = Some((start, end));
         }
     }
 
-    Ok(chosen.unwrap_or(head))
+    Ok(match chosen {
+        Some((start, end)) => make_snippet(&characters, start, end),
+        None => head,
+    })
 }
 
 fn validate_term(term: &str) -> Result<(), SnippetError> {
@@ -244,7 +257,7 @@ fn canonical_terms(terms: &[WeightedTerm]) -> Result<Vec<WeightedTerm>, SnippetE
                 term: term.term.clone(),
             });
         }
-        let name: String = term.term.chars().flat_map(char::to_lowercase).collect();
+        let name = normalize_term(&term.term);
         if let Some(existing) = canonical.insert(name.clone(), term.weight)
             && existing.to_bits() != term.weight.to_bits()
         {
@@ -265,34 +278,39 @@ struct Span {
 }
 
 fn term_spans(text: &[char], terms: &[WeightedTerm]) -> Vec<Span> {
+    let active: std::collections::HashMap<&str, usize> = terms
+        .iter()
+        .enumerate()
+        .filter(|(_, weighted)| weighted.weight > 0.0)
+        .map(|(index, weighted)| (weighted.term.as_str(), index))
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
     let mut spans = Vec::new();
-    for (term_index, weighted) in terms.iter().enumerate() {
-        if weighted.weight <= 0.0 {
+    let mut token = String::new();
+    let mut index = 0;
+    while index < text.len() {
+        if !is_identifier(text[index]) {
+            index += 1;
             continue;
         }
-        let needle = weighted.term.chars().collect::<Vec<_>>();
-        if needle.len() > text.len() {
-            continue;
+        let start = index;
+        token.clear();
+        while index < text.len() && is_identifier(text[index]) {
+            for folded in text[index].to_lowercase() {
+                if is_identifier(folded) {
+                    token.push(folded);
+                }
+            }
+            index += 1;
         }
-        for start in 0..=text.len() - needle.len() {
-            let end = start + needle.len();
-            if start > 0 && is_identifier(text[start - 1]) {
-                continue;
-            }
-            if end < text.len() && is_identifier(text[end]) {
-                continue;
-            }
-            if text[start..end]
-                .iter()
-                .zip(&needle)
-                .all(|(actual, expected)| actual.to_lowercase().eq(expected.to_lowercase()))
-            {
-                spans.push(Span {
-                    start,
-                    end,
-                    term: term_index,
-                });
-            }
+        if let Some(&term) = active.get(token.as_str()) {
+            spans.push(Span {
+                start,
+                end: index,
+                term,
+            });
         }
     }
     spans

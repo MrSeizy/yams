@@ -304,6 +304,9 @@ pub fn exact_identifier_match(
     lexical_leader: Option<&str>,
     chunks: &[LiteralChunk<'_>],
 ) -> Option<ExactMatch> {
+    if !query.is_ascii() {
+        return None;
+    }
     let token = single_ascii_identifier_token(query)?;
     let lower_camel_case = token.as_bytes()[0].is_ascii_lowercase()
         && token.as_bytes()[1..].iter().any(u8::is_ascii_uppercase);
@@ -431,6 +434,10 @@ impl SelectedHit {
 
     pub const fn score(&self) -> f64 {
         self.score.get()
+    }
+
+    pub(crate) const fn normalized_score(&self) -> NormalizedScore {
+        self.score
     }
 
     pub const fn exact(&self) -> bool {
@@ -596,6 +603,27 @@ pub fn select(
     lexical_leader: Option<&str>,
     config: SelectionConfig,
 ) -> Result<SelectionOutcome, SelectionError> {
+    select_with_ungated(
+        query,
+        baseline,
+        ranked,
+        literal_chunks,
+        lexical_leader,
+        config,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// Run selection once and return both the configured outcome and the ungated
+/// pre-gate hits so callers building `--explain` metadata never run selection twice.
+pub(crate) fn select_with_ungated(
+    query: &str,
+    baseline: Option<NormalizedScore>,
+    ranked: &[RankedHit],
+    literal_chunks: &[LiteralChunk<'_>],
+    lexical_leader: Option<&str>,
+    config: SelectionConfig,
+) -> Result<(SelectionOutcome, Vec<SelectedHit>), SelectionError> {
     for hit in ranked {
         validate_hit(hit)?;
     }
@@ -654,7 +682,12 @@ pub fn select(
         }
         None => (Vec::new(), None),
     };
-    let hits = if applied { gated } else { shown };
+    let (hits, ungated) = if applied {
+        (gated, shown)
+    } else {
+        let ungated = shown.clone();
+        (shown, ungated)
+    };
     let exit_code = if !hits.is_empty() {
         ExitCode::Ok
     } else if baseline.is_none() {
@@ -663,13 +696,16 @@ pub fn select(
         ExitCode::Unsure
     };
 
-    Ok(SelectionOutcome {
-        query: query.to_owned(),
-        hits,
-        applied,
-        gate,
-        exit_code,
-    })
+    Ok((
+        SelectionOutcome {
+            query: query.to_owned(),
+            hits,
+            applied,
+            gate,
+            exit_code,
+        },
+        ungated,
+    ))
 }
 
 fn selected_hit(

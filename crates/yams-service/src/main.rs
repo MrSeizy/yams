@@ -130,7 +130,12 @@ pub(crate) fn execute_request<E: Embedder>(
     dimensions: usize,
     request: Request,
 ) -> ExecutionOutput {
-    if request.argv.iter().any(|argument| argument == "--write") {
+    if request
+        .argv
+        .iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| argument == "--write")
+    {
         return ExecutionOutput::new(2, "", "yams: --write is not a service operation\n");
     }
     let mut embedder = SharedEmbedder {

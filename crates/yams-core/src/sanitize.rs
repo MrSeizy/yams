@@ -18,7 +18,7 @@ pub enum TerminalText {
 /// `Inline` for untrusted fields, `Multiline` for full bodies, and
 /// `RenderedFrame` as the final choke point around trusted styling.
 pub fn sanitize_terminal(input: &str, context: TerminalText) -> Cow<'_, str> {
-    let mut output = String::with_capacity(input.len());
+    let mut output: Option<String> = None;
     let mut index = 0;
 
     while index < input.len() {
@@ -28,7 +28,9 @@ pub fn sanitize_terminal(input: &str, context: TerminalText) -> Cow<'_, str> {
                 .iter()
                 .find(|style| remainder.starts_with(**style))
         {
-            output.push_str(style);
+            if let Some(buffer) = output.as_mut() {
+                buffer.push_str(style);
+            }
             index += style.len();
             continue;
         }
@@ -37,22 +39,24 @@ pub fn sanitize_terminal(input: &str, context: TerminalText) -> Cow<'_, str> {
             .chars()
             .next()
             .expect("index remains at a UTF-8 boundary inside the string");
-        index += character.len_utf8();
-        if is_unsafe_control(character) {
-            let layout_allowed =
-                context != TerminalText::Inline && matches!(character, '\t' | '\n');
-            if layout_allowed {
-                output.push(character);
+        let char_len = character.len_utf8();
+        let drop_char = is_unsafe_control(character)
+            && !(context != TerminalText::Inline && matches!(character, '\t' | '\n'));
+        if drop_char {
+            if output.is_none() {
+                let mut buffer = String::with_capacity(input.len());
+                buffer.push_str(&input[..index]);
+                output = Some(buffer);
             }
-        } else {
-            output.push(character);
+        } else if let Some(buffer) = output.as_mut() {
+            buffer.push(character);
         }
+        index += char_len;
     }
 
-    if output == input {
-        Cow::Borrowed(input)
-    } else {
-        Cow::Owned(output)
+    match output {
+        Some(buffer) => Cow::Owned(buffer),
+        None => Cow::Borrowed(input),
     }
 }
 

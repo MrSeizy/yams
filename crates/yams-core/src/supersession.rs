@@ -91,12 +91,17 @@ fn without_html_comments(line: &str, in_comment: &mut bool) -> String {
     visible
 }
 
-pub fn valid_replacement_slug(slug: &str) -> bool {
+/// Return `true` when `slug` is a valid canonical page slug (1–64 lowercase ASCII letters, digits, or hyphens).
+pub fn is_valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 64
         && slug
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+pub fn valid_replacement_slug(slug: &str) -> bool {
+    is_valid_slug(slug)
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]

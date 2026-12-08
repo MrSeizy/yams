@@ -8,25 +8,18 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, FileType, FlockOperation, Mode, Stat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
 use crate::home::StoreHome;
 use crate::project::StoreError;
+pub(crate) use yams_fs::appended_name;
+use yams_fs::{
+    CREATE_FILE_FLAGS, DIRECTORY_FLAGS, EXISTING_FILE_FLAGS, Identity, READ_ONLY_FILE_FLAGS,
+    mode_bits, owner_id,
+};
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const EXISTING_FILE_FLAGS: OFlags = OFlags::RDWR
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
-const CREATE_FILE_FLAGS: OFlags = EXISTING_FILE_FLAGS
-    .union(OFlags::CREATE)
-    .union(OFlags::EXCL);
 const SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
 const SQLITE_INITIALIZATION_LOCK_SUFFIX: &str = "-init.lock";
 const VECTOR_MUTATION_LOCK_NAME: &str = "vectors.sqlite3-mutation.lock";
@@ -66,23 +59,6 @@ pub(crate) fn immutable_uri(path: &Path) -> String {
     }
     uri.push_str("?mode=ro&immutable=1");
     uri
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    device: u64,
-    inode: u64,
-}
-
-impl Identity {
-    // rustix exposes different Stat field widths across supported targets.
-    #[allow(clippy::unnecessary_cast)]
-    fn from_stat(stat: &Stat) -> Self {
-        Self {
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -330,6 +306,54 @@ impl SecureStoreDirectory {
         verify_named_identity(self.fd(), &name, &path, Identity::from_stat(&after))
     }
 
+    pub(crate) fn pin_wal_reader_sidecars(
+        &self,
+        database_name: &OsStr,
+    ) -> Result<PinnedWalReaderSidecars, StoreError> {
+        self.revalidate()?;
+        self.refuse_sidecar(database_name, "-journal")?;
+        let mut pinned = Vec::new();
+        for suffix in ["-wal", "-shm"] {
+            let name = appended_name(database_name, suffix);
+            let path = self.path().join(&name);
+            let fd = match rfs::openat(self.fd(), &name, READ_ONLY_FILE_FLAGS, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => {
+                    pinned.push(None);
+                    continue;
+                }
+                Err(_) => return Err(StoreError::UnsafeSidecar { path }),
+            };
+            let stat =
+                rfs::fstat(&fd).map_err(|_| StoreError::UnsafeSidecar { path: path.clone() })?;
+            validate_database_file(&path, &stat)
+                .map_err(|_| StoreError::UnsafeSidecar { path: path.clone() })?;
+            let identity = Identity::from_stat(&stat);
+            verify_named_identity(self.fd(), &name, &path, identity)
+                .map_err(|_| StoreError::UnsafeSidecar { path: path.clone() })?;
+            #[allow(clippy::unnecessary_cast)]
+            pinned.push(Some(PinnedWalSidecar {
+                fd,
+                identity,
+                name,
+                path,
+                size: stat.st_size as u64,
+            }));
+        }
+        let mut pinned = pinned.into_iter();
+        let wal = pinned.next().expect("wal suffix always pinned");
+        let shm = pinned.next().expect("shm suffix always pinned");
+        if let Some(ref wal_sidecar) = wal
+            && wal_sidecar.size > 0
+            && shm.is_none()
+        {
+            return Err(StoreError::UnsafeSidecar {
+                path: wal_sidecar.path.clone(),
+            });
+        }
+        Ok(PinnedWalReaderSidecars { wal, shm })
+    }
+
     pub(crate) fn pin_empty_vector_reader_sidecars(
         &self,
         database_name: &OsStr,
@@ -438,6 +462,82 @@ impl PinnedVectorReaderSidecars {
         self.wal.revalidate(directory)?;
         self.shm.revalidate(directory)
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct PinnedWalReaderSidecars {
+    wal: Option<PinnedWalSidecar>,
+    shm: Option<PinnedWalSidecar>,
+}
+
+impl PinnedWalReaderSidecars {
+    pub(crate) fn revalidate(
+        &self,
+        directory: &SecureStoreDirectory,
+        database_name: &OsStr,
+    ) -> Result<(), StoreError> {
+        directory.revalidate()?;
+        directory.refuse_sidecar(database_name, "-journal")?;
+        for (suffix, sidecar) in [("-wal", &self.wal), ("-shm", &self.shm)] {
+            let name = appended_name(database_name, suffix);
+            let path = directory.path().join(&name);
+            match sidecar {
+                Some(pinned) => {
+                    let stat = rfs::fstat(&pinned.fd).map_err(|_| StoreError::UnsafeSidecar {
+                        path: pinned.path.clone(),
+                    })?;
+                    validate_database_file(&pinned.path, &stat).map_err(|_| {
+                        StoreError::UnsafeSidecar {
+                            path: pinned.path.clone(),
+                        }
+                    })?;
+                    if Identity::from_stat(&stat) != pinned.identity {
+                        return Err(StoreError::UnsafeSidecar {
+                            path: pinned.path.clone(),
+                        });
+                    }
+                    match rfs::statat(directory.fd(), &pinned.name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Err(Errno::NOENT) => {}
+                        Ok(named) => {
+                            if Identity::from_stat(&named) != pinned.identity {
+                                return Err(StoreError::UnsafeSidecar {
+                                    path: pinned.path.clone(),
+                                });
+                            }
+                            validate_database_file(&pinned.path, &named).map_err(|_| {
+                                StoreError::UnsafeSidecar {
+                                    path: pinned.path.clone(),
+                                }
+                            })?;
+                        }
+                        Err(_) => {
+                            return Err(StoreError::UnsafeSidecar {
+                                path: pinned.path.clone(),
+                            });
+                        }
+                    }
+                }
+                None => match rfs::statat(directory.fd(), &name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(named) => {
+                        validate_database_file(&path, &named)
+                            .map_err(|_| StoreError::UnsafeSidecar { path: path.clone() })?;
+                    }
+                    Err(Errno::NOENT) => {}
+                    Err(_) => return Err(StoreError::UnsafeSidecar { path }),
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PinnedWalSidecar {
+    fd: OwnedFd,
+    identity: Identity,
+    name: OsString,
+    path: PathBuf,
+    size: u64,
 }
 
 #[derive(Debug)]
@@ -1043,22 +1143,6 @@ fn verify_named_identity(
     }
     validate_database_file(path, &named)?;
     Ok(())
-}
-
-pub(crate) fn appended_name(name: &OsStr, suffix: &str) -> OsString {
-    let mut value = name.to_owned();
-    value.push(suffix);
-    value
-}
-
-fn mode_bits(stat: &Stat) -> u32 {
-    stat.st_mode as u32 & 0o7777
-}
-
-// rustix exposes different Stat field widths across supported targets.
-#[allow(clippy::unnecessary_cast)]
-fn owner_id(stat: &Stat) -> u32 {
-    stat.st_uid as u32
 }
 
 fn io_error(operation: &'static str, path: &Path, error: Errno) -> StoreError {

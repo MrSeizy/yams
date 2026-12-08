@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, Stat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -21,21 +21,9 @@ use crate::lock::{
     acquire_lock_with_timeout,
 };
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
-const TEMP_FLAGS: OFlags = OFlags::WRONLY
-    .union(OFlags::CREATE)
-    .union(OFlags::EXCL)
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
+use yams_fs::{
+    CREATE_WRITE_ONLY_FLAGS as TEMP_FLAGS, DIRECTORY_FLAGS, READ_ONLY_FILE_FLAGS as FILE_FLAGS,
+};
 const INDEX_NAME: &str = "INDEX.md";
 const PAGES_NAME: &str = "pages";
 const TEMP_ATTEMPTS: u64 = 128;
@@ -393,11 +381,7 @@ fn reindex_from_fd(
         before.clone()
     };
     let canonical = rebuild_index(&source, &pages)?;
-    let comparison = if options.adopt {
-        compare_index(&before, &canonical)
-    } else {
-        check_index(&before, &pages)?
-    };
+    let comparison = compare_index(&before, &canonical);
     let changed = canonical.as_bytes() != inputs.index.bytes;
 
     if !changed || options.check_only {
@@ -606,10 +590,18 @@ fn read_bound_file(
 
 fn read_exact_descriptor(fd: OwnedFd, path: &Path) -> Result<Vec<u8>, DurableError> {
     let before = descriptor_state(&fd, path, "inspect descriptor before reading")?;
+    if before.size > crate::MAX_STORED_FILE_BYTES {
+        return Err(unsafe_error(path, "file exceeds maximum readable size"));
+    }
     let mut file = File::from(fd);
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.by_ref()
+        .take(crate::MAX_STORED_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| std_io_error("read", path, error))?;
+    if bytes.len() as u64 > crate::MAX_STORED_FILE_BYTES {
+        return Err(unsafe_error(path, "file exceeds maximum readable size"));
+    }
     let after = descriptor_state(&file, path, "inspect descriptor after reading")?;
     if before != after || after.size != bytes.len() as u64 {
         return Err(raced(path, "reading", "descriptor metadata changed"));

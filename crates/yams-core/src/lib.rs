@@ -43,7 +43,7 @@ pub use snippet::{
     SNIPPET_GAIN, SNIPPET_WIDTH, Snippet, SnippetError, SnippetStatistics, TermFrequency,
     WeightedTerm, query_terms, snippet, term_weights,
 };
-pub use supersession::{SupersessionError, superseded_by, valid_replacement_slug};
+pub use supersession::{SupersessionError, is_valid_slug, superseded_by, valid_replacement_slug};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]

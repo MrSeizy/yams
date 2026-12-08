@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
@@ -1144,11 +1145,8 @@ pub(crate) fn scalar_problem(value: &str) -> Option<String> {
     if value.contains("<!--") || value.contains("-->") {
         return Some("summary contains an HTML comment delimiter".to_owned());
     }
-    if value.contains("(pages/") && value.contains(".md)") {
-        let link = Regex::new(r"\(pages/[^)]+\.md\)").expect("constant regex");
-        if link.is_match(value) {
-            return Some("summary contains index-link-shaped text".to_owned());
-        }
+    if value.contains("(pages/") && value.contains(".md)") && INDEX_LINK_RE.is_match(value) {
+        return Some("summary contains index-link-shaped text".to_owned());
     }
     None
 }
@@ -1188,13 +1186,19 @@ fn render_page(
     page
 }
 
+static INDEX_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(pages/[^)]+\.md\)").expect("constant regex"));
+static FENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)```.*?```|~~~.*?~~~").expect("constant regex"));
+static URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https?://[^\s\x1C-\x1F]+").expect("constant regex"));
+static LINE_REF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+\.py:\d+").expect("constant regex"));
+
 fn first_line_reference(source: &str) -> Option<String> {
-    let fence = Regex::new(r"(?s)```.*?```|~~~.*?~~~").expect("constant regex");
-    let url = Regex::new(r"https?://[^\s\x1C-\x1F]+").expect("constant regex");
-    let reference = Regex::new(r"[A-Za-z0-9_./-]+\.py:\d+").expect("constant regex");
-    let without_fences = fence.replace_all(source, "");
-    let without_exemptions = url.replace_all(&without_fences, "");
-    reference
+    let without_fences = FENCE_RE.replace_all(source, "");
+    let without_exemptions = URL_RE.replace_all(&without_fences, "");
+    LINE_REF_RE
         .find(&without_exemptions)
         .map(|matched| matched.as_str().to_owned())
 }

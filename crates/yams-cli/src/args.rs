@@ -38,6 +38,7 @@ pub enum DirectOperation {
     Stats,
     Projects,
     Gc,
+    Brief,
 }
 
 impl fmt::Display for DirectOperation {
@@ -50,6 +51,7 @@ impl fmt::Display for DirectOperation {
             Self::Stats => "stats",
             Self::Projects => "projects",
             Self::Gc => "garbage collection",
+            Self::Brief => "brief",
         })
     }
 }
@@ -69,6 +71,7 @@ pub struct DirectRequest {
     pub explain: bool,
     pub min_score: Option<f64>,
     pub max_gap: Option<f64>,
+    pub brief: Option<yams_wiki::BriefOptions>,
 }
 
 impl DirectRequest {
@@ -106,7 +109,7 @@ impl DirectCompletion {
         }
     }
 
-    fn usage(message: impl Into<String>, writes: bool, hint: &str) -> Self {
+    pub(crate) fn usage(message: impl Into<String>, writes: bool, hint: &str) -> Self {
         let message = message.into();
         if writes {
             let stdout = compact_json_line(&serde_json::json!({
@@ -239,7 +242,7 @@ pub enum ParseOutcome {
     infer_long_args = false,
     args_override_self = true,
     disable_version_flag = true,
-    after_long_help = "environment:\n  YAMS_HOME            place all mutable state beneath an explicit root\n  YAMS_DIRS            trusted path-list replacing corpus discovery; `/` and symlink escapes are refused\n  YAMS_ALLOW_NET       set to 1 to allow model downloads\n  YAMS_NO_SERVICE      set to 1 to force direct execution\n  YAMS_SERVICE_SOCKET  override the local service socket"
+    after_long_help = "See also: yams brief --help (bounded repository context).\n\nenvironment:\n  YAMS_HOME            place all mutable state beneath an explicit root\n  YAMS_DIRS            trusted path-list replacing corpus discovery; `/` and symlink escapes are refused\n  YAMS_ALLOW_NET       set to 1 to allow model downloads\n  YAMS_NO_SERVICE      set to 1 to force direct execution\n  YAMS_SERVICE_SOCKET  override the local service socket"
 )]
 struct CliArgs {
     /// What you want to recall.
@@ -317,6 +320,9 @@ where
     A: Into<OsString>,
 {
     let raw: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    if raw.get(1).is_some_and(|arg| arg == "brief") {
+        return crate::brief::parse(&raw);
+    }
     let writes = selects_write(&raw);
     let normalized = normalize_arguments(&raw);
 
@@ -460,7 +466,7 @@ fn normalize_arguments(raw: &[OsString]) -> NormalizedArguments {
             arguments.push(OsString::from(placeholder));
             index += 1;
             continue;
-        } else if text == "index" {
+        } else if index == 1 && text == "index" {
             "--index".to_owned()
         } else if text != "-"
             && text.starts_with('-')
@@ -872,6 +878,7 @@ fn validate(args: CliArgs, writes: bool) -> ParseOutcome {
         explain: args.explain,
         min_score,
         max_gap,
+        brief: None,
     })
 }
 
@@ -916,6 +923,7 @@ fn operation_flag(operation: DirectOperation) -> &'static str {
         DirectOperation::Stats => "stats",
         DirectOperation::Projects => "projects",
         DirectOperation::Gc => "gc",
+        DirectOperation::Brief => "brief",
     }
 }
 
@@ -1167,11 +1175,11 @@ fn is_python_whitespace(character: char) -> bool {
     )
 }
 
-fn is_python_string_whitespace(character: char) -> bool {
+pub(crate) fn is_python_string_whitespace(character: char) -> bool {
     is_python_whitespace(character) || matches!(character, '\u{001c}'..='\u{001f}')
 }
 
-fn python_float_repr(value: f64) -> String {
+pub(crate) fn python_float_repr(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_owned();
     }

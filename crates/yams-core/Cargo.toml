@@ -15,6 +15,7 @@ rustix.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 unicode-general-category.workspace = true
+yams-fs = { path = "../yams-fs" }
 
 [dev-dependencies]
 tempfile.workspace = true

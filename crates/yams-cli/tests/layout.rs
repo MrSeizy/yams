@@ -46,6 +46,7 @@ fn default_macos_layout_uses_external_standard_directories() {
         layout.service_socket,
         layout.runtime_dir.join("service.sock")
     );
+    assert_eq!(layout.discovery_home, PathBuf::from("/fictional/home/alex"));
     assert_eq!(layout.cwd, inputs().cwd);
 }
 
@@ -68,6 +69,7 @@ fn yams_home_collapses_mutable_state_under_an_explicit_flat_base() {
         layout.service_socket,
         PathBuf::from("/sandbox/state/service.sock")
     );
+    assert_eq!(layout.discovery_home, PathBuf::from("/sandbox/state"));
 }
 
 #[test]

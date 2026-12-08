@@ -10,7 +10,7 @@ use fastembed::{
 };
 use hf_hub::api::sync::ApiBuilder;
 use hf_hub::{Repo, RepoType};
-use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, FileType, Mode, Stat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use sha2::{Digest, Sha256};
@@ -120,15 +120,7 @@ const REQUIRED_ARTIFACTS: [&str; 5] = [
 const MODEL_BYTES_MAX: usize = 1024 * 1024 * 1024;
 const TOKENIZER_BYTES_MAX: usize = 64 * 1024 * 1024;
 const CONFIG_BYTES_MAX: usize = 4 * 1024 * 1024;
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
+use yams_fs::{DIRECTORY_FLAGS, READ_ONLY_FILE_FLAGS as FILE_FLAGS};
 
 /// A 768-dimensional Jina v2 base-English adapter with validated output.
 pub struct JinaEmbedder {
@@ -332,9 +324,8 @@ fn build_offline(model_cache: &Path) -> Result<BuiltJina, JinaError> {
     let options = InitOptionsUserDefined::new()
         .with_max_length(JINA_MAX_LENGTH)
         .with_intra_threads(1);
-    let model = TextEmbedding::try_new_from_user_defined(model, options);
-    snapshot.revalidate()?;
-    let model = model.map_err(|error| JinaError::ModelConstruction(error.to_string()))?;
+    let model = TextEmbedding::try_new_from_user_defined(model, options)
+        .map_err(|error| JinaError::ModelConstruction(error.to_string()))?;
     Ok(BuiltJina { model, signature })
 }
 
@@ -997,9 +988,9 @@ impl PinnedFile {
             });
         }
         let mut bytes = Vec::with_capacity(self.state.size as usize);
+        let mut buffer = [0_u8; 64 * 1024];
         loop {
             let remaining = maximum.saturating_sub(bytes.len());
-            let mut buffer = [0_u8; 64 * 1024];
             let limit = buffer.len().min(remaining.saturating_add(1));
             let read = match rustix::io::read(&self.fd, &mut buffer[..limit]) {
                 Ok(read) => read,

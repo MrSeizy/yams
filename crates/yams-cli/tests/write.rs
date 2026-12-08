@@ -163,6 +163,24 @@ fn every_direct_write_failure_is_one_compact_json_object() {
             &when(),
         ),
     ];
+    let nonexistent_project = temporary.path().join("no-such-project");
+    let configuration_failure = execute_direct(
+        [
+            "yams",
+            "--write",
+            "--project",
+            nonexistent_project.to_str().unwrap(),
+        ],
+        std::iter::empty::<(OsString, OsString)>(),
+        &runtime,
+        CREATE_JSON.as_bytes(),
+        &when(),
+    );
+    assert_eq!(configuration_failure.exit_code, ExitCode::Usage);
+    let body = json(&configuration_failure);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["exit"], 2);
+
     for completion in cases {
         assert_ne!(completion.exit_code, ExitCode::Ok);
         let body = json(&completion);

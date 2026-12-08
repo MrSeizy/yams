@@ -394,3 +394,47 @@ fn hybrid_rank_falls_back_to_dense_when_no_lexical_page_has_a_vector() {
     assert_eq!(hits[0].selected_chunk(), hits[0].dense_chunk());
     assert_eq!(hits[0].fusion(), None);
 }
+
+#[test]
+fn dense_rank_clamps_unit_stride_scores_into_the_cosine_range() {
+    let identical = dense_rank(
+        &[1.0, 1.0, 1.0],
+        &[DenseCandidate::new(
+            ChunkId::new(page("/fictional/shared/alpha.md"), 0),
+            &[1.0, 1.0, 1.0],
+        )],
+    )
+    .unwrap();
+    assert_eq!(identical.len(), 1);
+    assert_eq!(identical[0].score().get(), 1.0);
+
+    let opposite = dense_rank(
+        &[1.0, 1.0, 1.0],
+        &[DenseCandidate::new(
+            ChunkId::new(page("/fictional/shared/alpha.md"), 0),
+            &[-1.0, -1.0, -1.0],
+        )],
+    )
+    .unwrap();
+    assert_eq!(opposite.len(), 1);
+    assert_eq!(opposite[0].score().get(), -1.0);
+}
+
+#[test]
+fn dense_rank_returns_empty_for_no_candidates() {
+    assert_eq!(dense_rank(&[], &[]), Ok(Vec::new()));
+}
+
+#[test]
+fn dense_rank_reports_dimension_mismatch_before_query_validation() {
+    assert_eq!(
+        dense_rank(
+            &[0.0],
+            &[DenseCandidate::new(
+                ChunkId::new(page("/fictional/shared/alpha.md"), 0),
+                &[1.0, 2.0],
+            )],
+        ),
+        Err(RankError::DimensionMismatch { left: 1, right: 2 })
+    );
+}

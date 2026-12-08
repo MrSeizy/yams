@@ -12,18 +12,11 @@ use thiserror::Error;
 
 /// Persistent lock-file name shared by every wiki reader and writer.
 pub const LOCK_NAME: &str = ".write.lock";
+use yams_fs::{DIRECTORY_FLAGS, Identity, READ_ONLY_FILE_FLAGS as EXISTING_LOCK_FLAGS};
+
 /// Default maximum time spent acquiring or safely rebinding the wiki lock.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(50);
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const EXISTING_LOCK_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
 const CREATE_LOCK_FLAGS: OFlags = EXISTING_LOCK_FLAGS
     .union(OFlags::CREATE)
     .union(OFlags::EXCL);
@@ -148,6 +141,25 @@ impl LockGuard {
         self.target.corpus_fd.as_fd()
     }
 
+    /// Verify that `LOCK_NAME` inside the pinned corpus fd still names our lock inode.
+    ///
+    /// Unlike [`Self::revalidate_before_commit`], this stays strictly relative to
+    /// `corpus_fd` so rollback can still clean up a run-created lock file even if
+    /// an ancestor directory path was moved.
+    pub(crate) fn lock_name_matches_fd(&self) -> bool {
+        let Ok(by_fd) = rfs::fstat(&self.target.lock_fd) else {
+            return false;
+        };
+        let Ok(by_name) = rfs::statat(
+            self.target.corpus_fd.as_fd(),
+            LOCK_NAME,
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) else {
+            return false;
+        };
+        Identity::from_stat(&by_fd) == Identity::from_stat(&by_name)
+    }
+
     /// Revalidate every pinned name and identity immediately before commit.
     ///
     /// A same-UID process with directory write permission can still replace a
@@ -198,23 +210,6 @@ pub fn acquire_lock_with_timeout(
 ) -> Result<LockLease, LockError> {
     let mut runtime = SystemRuntime::new();
     acquire_with_runtime(corpus, mode, timeout, &mut runtime)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    device: u64,
-    inode: u64,
-}
-
-impl Identity {
-    // rustix exposes different Stat field widths across supported targets.
-    #[allow(clippy::unnecessary_cast)]
-    fn from_stat(stat: &Stat) -> Self {
-        Self {
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -315,13 +310,13 @@ fn acquire_with_runtime(
             match runtime.flock(target.lock_fd.as_fd(), operation) {
                 Ok(()) => {
                     runtime.after_flock_succeeded(&target.lock_path);
-                    if runtime.now() >= deadline {
+                    if !timeout.is_zero() && runtime.now() >= deadline {
                         unlock(runtime, &target)?;
                         return Err(busy(target.lock_path, mode, timeout));
                     }
                     match revalidate_target(&target)? {
                         Binding::Current => {
-                            if runtime.now() >= deadline {
+                            if !timeout.is_zero() && runtime.now() >= deadline {
                                 unlock(runtime, &target)?;
                                 return Err(busy(target.lock_path, mode, timeout));
                             }

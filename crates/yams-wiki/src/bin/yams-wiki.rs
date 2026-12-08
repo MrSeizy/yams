@@ -274,8 +274,8 @@ fn run_init_plan(
         }
     } else {
         match assemble_plan_request(&args, stderr)? {
-            Some(request) => request,
-            None => return Ok(ExitCode::Usage),
+            Ok(request) => request,
+            Err(exit_code) => return Ok(exit_code),
         }
     };
     match plan_repository(&request) {
@@ -290,16 +290,17 @@ fn run_init_plan(
 fn assemble_plan_request(
     args: &PlanArgs<'_>,
     stderr: &mut impl Write,
-) -> io::Result<Option<InitPlanRequest>> {
+) -> io::Result<Result<InitPlanRequest, ExitCode>> {
     let Some(inspection_path) = args.from_inspect else {
         write_diagnostic(stderr, "init plan requires --request or --from-inspect")?;
-        return Ok(None);
+        return Ok(Err(ExitCode::Usage));
     };
     let inspection: InitInspection = match read_bounded_json(inspection_path) {
         Ok(inspection) => inspection,
         Err(error) => {
+            let exit = plan_input_exit(&error);
             write_plan_input_error(inspection_path, "inspection", error, stderr)?;
-            return Ok(None);
+            return Ok(Err(exit));
         }
     };
     let project_page: Option<ProjectPageRequest> = match args.project_page {
@@ -307,8 +308,9 @@ fn assemble_plan_request(
         Some(path) => match read_bounded_json(path) {
             Ok(page) => Some(page),
             Err(error) => {
+                let exit = plan_input_exit(&error);
                 write_plan_input_error(path, "project page", error, stderr)?;
-                return Ok(None);
+                return Ok(Err(exit));
             }
         },
     };
@@ -317,8 +319,9 @@ fn assemble_plan_request(
         Some(path) => match read_bounded_utf8(path) {
             Ok(text) => text,
             Err(error) => {
+                let exit = plan_input_exit(&error);
                 write_plan_input_error(path, "AGENTS.md", error, stderr)?;
-                return Ok(None);
+                return Ok(Err(exit));
             }
         },
     };
@@ -328,7 +331,7 @@ fn assemble_plan_request(
             Ok(mode) => Some(mode),
             Err(message) => {
                 write_diagnostic(stderr, message)?;
-                return Ok(None);
+                return Ok(Err(ExitCode::Usage));
             }
         },
     };
@@ -337,10 +340,10 @@ fn assemble_plan_request(
         .map(str::to_owned)
         .unwrap_or_else(|| Local::now().date_naive().to_string());
     match plan_request_from_inspection(&inspection, mode, date, project_page, agents_md) {
-        Ok(request) => Ok(Some(request)),
+        Ok(request) => Ok(Ok(request)),
         Err(error) => {
             write_diagnostic(stderr, &error)?;
-            Ok(None)
+            Ok(Err(ExitCode::Usage))
         }
     }
 }
@@ -522,7 +525,7 @@ fn run_check(
         }
     };
     for note in report.notes {
-        writeln!(stdout, "{note}")?;
+        write_diagnostic(stdout, note)?;
     }
     for failure in &report.failures {
         write_diagnostic(stderr, failure)?;
@@ -693,7 +696,7 @@ fn run_catalog(
     match reindex_wiki(path, &options) {
         Ok(result) => {
             if let Some(note) = result.isolation_note {
-                writeln!(stdout, "{note}")?;
+                write_diagnostic(stdout, note)?;
             }
             if check {
                 if result.changed {

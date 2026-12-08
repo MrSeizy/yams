@@ -435,3 +435,32 @@ fn management_reports_missing_index_as_typed_error() {
         Err(ManagementError::MissingIndex { .. })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_a_dangling_symlinked_vector_cache_without_creating_lock_files() {
+    let fixture = Fixture::new();
+    let private = fixture.home.vectors_path().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&private).unwrap();
+    let missing_target = fixture
+        .home
+        .vectors_path()
+        .parent()
+        .unwrap()
+        .join("missing");
+    std::os::unix::fs::symlink(&missing_target, fixture.home.vectors_path()).unwrap();
+
+    let error = yams_store::gc(&fixture.home).unwrap_err();
+
+    assert!(matches!(error, ManagementError::UnsafeIndexPath { .. }));
+    let entries = std::fs::read_dir(&private)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert!(
+        !entries
+            .iter()
+            .any(|name| name.to_string_lossy().contains("lock")),
+        "unexpected lock files: {entries:?}"
+    );
+}

@@ -7,8 +7,8 @@ use crate::{
     CANDIDATES, ChunkId, DenseCandidate, ExitCode, GateMode, GateVerdict, HitExplanation,
     LexicalCandidate, LiteralChunk, NormalizedScore, PageId, PageLabels, RankContribution,
     RankError, RankedHit, SNIPPET_GAIN, SNIPPET_WIDTH, SelectedChunk, SelectionConfig,
-    SelectionError, SnippetError, SnippetStatistics, dense_rank, hybrid_rank, query_terms, select,
-    snippet, term_weights,
+    SelectionError, SnippetError, SnippetStatistics, dense_rank, hybrid_rank, query_terms, snippet,
+    term_weights,
 };
 
 /// Renderer-independent metadata for one indexed page.
@@ -445,34 +445,20 @@ pub fn compose_search(request: SearchRequest<'_>) -> Result<SearchResponse, Sear
         .find(|candidate| dense_pages.contains(candidate.page()))
         .map(|candidate| candidate.page().as_str());
 
-    let bypass = SelectionConfig::new(
-        request.selection.limit(),
-        request.selection.min_score(),
-        request.selection.max_gap(),
-        GateMode::Bypass,
-    )
-    .expect("a validated selection remains valid when bypassing the gate");
     let baseline = dense.first().map(|page| page.score());
-    let ungated = select(
+    let (outcome, ungated_hits) = crate::select::select_with_ungated(
         request.query,
         baseline,
         &ranked,
         &literal,
         lexical_leader,
-        bypass,
+        request.selection,
     )?;
-    let outcome = if request.selection.gate_mode() == GateMode::Bypass {
-        ungated.clone()
-    } else {
-        select(
-            request.query,
-            baseline,
-            &ranked,
-            &literal,
-            lexical_leader,
-            request.selection,
-        )?
-    };
+
+    let page_by_path: BTreeMap<&str, &PageMetadata> = page_by_id
+        .values()
+        .map(|page| (page.id.as_str(), *page))
+        .collect();
 
     let weights = term_weights(request.snippet_statistics)?;
     let mut hits = outcome
@@ -483,7 +469,7 @@ pub fn compose_search(request: SearchRequest<'_>) -> Result<SearchResponse, Sear
             Ok(SearchHit {
                 name: hit.name().to_owned(),
                 path: hit.path().to_owned(),
-                score: crate::normalize_score(hit.score())?,
+                score: hit.normalized_score(),
                 text: hit.text().to_owned(),
                 snippet: window.text,
                 clipped_start: window.clipped_start,
@@ -492,16 +478,14 @@ pub fn compose_search(request: SearchRequest<'_>) -> Result<SearchResponse, Sear
                 status: hit.labels().status().map(str::to_owned),
                 project: hit.labels().project().map(str::to_owned),
                 exact: hit.exact(),
-                superseded_by: page_by_id
-                    .values()
-                    .find(|page| page.id.as_str() == hit.path())
+                superseded_by: page_by_path
+                    .get(hit.path())
                     .and_then(|page| replacement_path(page)),
                 supersedes: Vec::new(),
             })
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
-    let mut explained_hits: BTreeMap<String, HitExplanation> = ungated
-        .hits()
+    let mut explained_hits: BTreeMap<String, HitExplanation> = ungated_hits
         .iter()
         .map(|hit| (hit.path().to_owned(), hit.explanation().clone()))
         .collect();
@@ -510,9 +494,9 @@ pub fn compose_search(request: SearchRequest<'_>) -> Result<SearchResponse, Sear
     let original = hits.clone();
     let mut primary = Vec::<SearchHit>::new();
     for hit in &original {
-        let page = page_by_id
-            .values()
-            .find(|page| page.id.as_str() == hit.path)
+        let page = page_by_path
+            .get(hit.path.as_str())
+            .copied()
             .expect("selected page metadata exists");
         let Some(replacement) = terminal_replacement(page, &page_by_id) else {
             if !primary.iter().any(|shown| shown.path == hit.path) {
@@ -729,7 +713,7 @@ fn validate_statistics(
     }
     let mut actual = BTreeSet::new();
     for frequency in &statistics.frequencies {
-        let term = frequency.term.to_ascii_lowercase();
+        let term = crate::snippet::normalize_term(&frequency.term);
         if !actual.insert(term.clone()) {
             return Err(SearchError::DuplicateSnippetTerm { term });
         }

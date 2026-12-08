@@ -1,7 +1,7 @@
 //! One-request bounded service exchange and model-free client.
 
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,12 +12,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
+use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::pipe::pipe;
 use thiserror::Error;
 use yams_protocol::{
     ADMISSION_TIMEOUT, Accepted, Completed, FrameReader, MAX_REQUEST_BYTES, Message, ProtocolError,
-    Rejected, Request, decode_request, receive_request_with_deadline, send_message_with_deadline,
+    Rejected, Request, decode_request, receive_request_with_deadline, send_message,
+    send_message_with_deadline,
 };
 
 use crate::peer::{PeerError, validate_peer};
@@ -258,6 +259,10 @@ where
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let (done_read, done_write) =
         pipe().map_err(|error| ServiceError::Io(io::Error::from(error)))?;
+    fcntl_setfd(&done_read, FdFlags::CLOEXEC)
+        .map_err(|error| ServiceError::Io(io::Error::from(error)))?;
+    fcntl_setfd(&done_write, FdFlags::CLOEXEC)
+        .map_err(|error| ServiceError::Io(io::Error::from(error)))?;
     rustix::io::ioctl_fionbio(&done_read, true)
         .map_err(|error| ServiceError::Io(io::Error::from(error)))?;
     rustix::io::ioctl_fionbio(&done_write, true)
@@ -289,13 +294,18 @@ where
             if active == 0 {
                 break;
             }
-            if shutdown_at.expect("shutdown timestamp inserted").elapsed()
-                >= Duration::from_secs(30)
-            {
+            let elapsed = shutdown_at.expect("shutdown timestamp inserted").elapsed();
+            if elapsed >= Duration::from_secs(30) {
                 stats.workers_stuck = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(5));
+            let remaining = Duration::from_secs(30)
+                .saturating_sub(elapsed)
+                .min(Duration::from_millis(50));
+            let timeout = duration_as_timespec(remaining);
+            let mut descriptors = [PollFd::new(&done_read, PollFlags::IN)];
+            let _ = poll(&mut descriptors, Some(&timeout));
+            drain_completion_pipe(&done_read);
             continue;
         }
 
@@ -333,7 +343,7 @@ where
                             stats.rejected += 1;
                             continue 'service;
                         };
-                        spawn_execution(
+                        if spawn_execution(
                             reservation,
                             admission.stream,
                             request,
@@ -341,8 +351,11 @@ where
                             Arc::clone(&handler),
                             done_tx.clone(),
                             Arc::clone(&done_write),
-                        );
-                        active += 1;
+                        ) {
+                            active += 1;
+                        } else {
+                            stats.rejected += 1;
+                        }
                     } else {
                         reject_bounded(
                             admission.stream,
@@ -394,7 +407,7 @@ where
                                     stats.rejected += 1;
                                     continue;
                                 };
-                                spawn_execution(
+                                if spawn_execution(
                                     reservation,
                                     admission.stream,
                                     request,
@@ -402,8 +415,11 @@ where
                                     Arc::clone(&handler),
                                     done_tx.clone(),
                                     Arc::clone(&done_write),
-                                );
-                                active += 1;
+                                ) {
+                                    active += 1;
+                                } else {
+                                    stats.rejected += 1;
+                                }
                             } else {
                                 reject_bounded(
                                     admission.stream,
@@ -718,17 +734,30 @@ fn poll_admission(admission: &mut PendingAdmission) -> AdmissionPoll {
 }
 
 fn reject_bounded(mut stream: UnixStream, code: &str, message: &str) {
-    if stream.set_nonblocking(false).is_err() {
-        return;
-    }
-    let _ = send_message_with_deadline(
-        &mut stream,
+    let mut frame = Vec::new();
+    if send_message(
+        &mut frame,
         &Message::Rejected(Rejected {
             code: code.into(),
             message: message.into(),
         }),
-        Instant::now() + REQUEST_FRAME_DEADLINE,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut written = 0;
+    while written < frame.len() {
+        match stream.write(&frame[written..]) {
+            Ok(0) => break,
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
 }
 
 fn spawn_execution<H>(
@@ -739,16 +768,19 @@ fn spawn_execution<H>(
     handler: Arc<H>,
     done: mpsc::Sender<()>,
     wake: Arc<OwnedFd>,
-) where
+) -> bool
+where
     H: Fn(Request) -> ExecutionOutput + Send + Sync + 'static,
 {
-    thread::spawn(move || {
-        // Held from the first line so the worker slot is released by Drop on
-        // every exit path -- normal return, an early `?` in execute_request, or
-        // an unwind outside the handler's own catch_unwind boundary.
-        let _guard = SlotGuard::new(done, wake);
-        let _ = execute_request(stream, timeout, request, |request| handler(request));
-    });
+    thread::Builder::new()
+        .spawn(move || {
+            // Held from the first line so the worker slot is released by Drop on
+            // every exit path -- normal return, an early `?` in execute_request, or
+            // an unwind outside the handler's own catch_unwind boundary.
+            let _guard = SlotGuard::new(done, wake);
+            let _ = execute_request(stream, timeout, request, |request| handler(request));
+        })
+        .is_ok()
 }
 
 /// Releases exactly one worker slot on drop -- on return, rejection, or unwind.

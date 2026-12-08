@@ -20,6 +20,12 @@ pub const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::DIRECTORY);
 
+/// `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`
+pub const READ_ONLY_FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
+
 /// `O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`
 pub const EXISTING_FILE_FLAGS: OFlags = OFlags::RDWR
     .union(OFlags::CLOEXEC)
@@ -30,6 +36,14 @@ pub const EXISTING_FILE_FLAGS: OFlags = OFlags::RDWR
 pub const CREATE_FILE_FLAGS: OFlags = EXISTING_FILE_FLAGS
     .union(OFlags::CREATE)
     .union(OFlags::EXCL);
+
+/// Exclusive write-only create: `O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`.
+pub const CREATE_WRITE_ONLY_FLAGS: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
 
 /// Device and inode identity for a pinned descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +139,18 @@ fn io_rename(from: &Path, to: &Path, error: Errno) -> RenameError {
         to: to.to_path_buf(),
         source: io::Error::from(error),
     }
+}
+
+/// Extract the owning user id as `u32` across Unix stat layouts.
+#[allow(clippy::unnecessary_cast)]
+pub fn owner_id(stat: &Stat) -> u32 {
+    stat.st_uid as u32
+}
+
+/// Extract permission bits (`0o7777`) as `u32` across Unix stat layouts.
+#[allow(clippy::unnecessary_cast)]
+pub fn mode_bits(stat: &Stat) -> u32 {
+    (stat.st_mode as u32) & 0o7777
 }
 
 /// Join an existing path's bytes with a suffix without UTF-8 requirements.

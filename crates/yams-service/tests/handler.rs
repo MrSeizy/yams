@@ -277,3 +277,97 @@ impl IndexedFixture {
         self.state.join("queries.jsonl")
     }
 }
+
+struct PanickingEmbedder;
+
+impl Embedder for PanickingEmbedder {
+    fn signature(&self) -> &str {
+        TEST_SIGNATURE
+    }
+
+    fn dimensions(&self) -> usize {
+        1
+    }
+
+    fn embed_passages(&mut self, _: &[String]) -> Result<Vec<Embedding>, EmbeddingError> {
+        panic!("usage-invalid operations must never reach the embedder")
+    }
+
+    fn embed_query(&mut self, _: &str) -> Result<Embedding, EmbeddingError> {
+        panic!("usage-invalid operations must never reach the embedder")
+    }
+}
+
+fn assert_usage_invalid_operation(operation: ServiceOperation) {
+    let fixture = IndexedFixture::new(false);
+    let model = Arc::new(Mutex::new(PanickingEmbedder));
+    let signature: Arc<str> = Arc::from(TEST_SIGNATURE);
+    let output = service_binary::execute_request(
+        &fixture.environment,
+        &model,
+        &signature,
+        1,
+        Request {
+            operation,
+            argv: Vec::new(),
+            cwd: fixture.project.to_string_lossy().into_owned(),
+        },
+    );
+    assert_eq!(output.exit_code, 2, "{}", output.stderr);
+}
+
+fn operation(kind: yams_protocol::OperationKind) -> ServiceOperation {
+    ServiceOperation {
+        kind,
+        query: String::new(),
+        k: "5".to_owned(),
+        json: false,
+        full: false,
+        no_gate: false,
+        explain: false,
+        min_score: None,
+        max_gap: None,
+        project: None,
+    }
+}
+
+#[test]
+fn invalid_service_operations_are_usage_errors_without_embedding() {
+    use yams_protocol::OperationKind;
+
+    let mut zero_k = operation(OperationKind::Search);
+    zero_k.query = "alpha".to_owned();
+    zero_k.k = "0".to_owned();
+
+    let mut nan_min_score = operation(OperationKind::Search);
+    nan_min_score.query = "alpha".to_owned();
+    nan_min_score.min_score = Some("NaN".to_owned());
+
+    let mut negative_max_gap = operation(OperationKind::Search);
+    negative_max_gap.query = "alpha".to_owned();
+    negative_max_gap.max_gap = Some("-1".to_owned());
+
+    let empty_query = operation(OperationKind::Search);
+
+    let mut explained_all = operation(OperationKind::All);
+    explained_all.query = "alpha".to_owned();
+    explained_all.explain = true;
+
+    let mut gc_with_project = operation(OperationKind::Gc);
+    gc_with_project.project = Some("/fictional/project".to_owned());
+
+    let mut full_stats = operation(OperationKind::Stats);
+    full_stats.full = true;
+
+    for invalid in [
+        zero_k,
+        nan_min_score,
+        negative_max_gap,
+        empty_query,
+        explained_all,
+        gc_with_project,
+        full_stats,
+    ] {
+        assert_usage_invalid_operation(invalid);
+    }
+}

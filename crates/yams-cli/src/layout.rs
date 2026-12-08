@@ -149,6 +149,7 @@ impl RuntimeInputs {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeLayout {
     pub cwd: PathBuf,
+    pub discovery_home: PathBuf,
     pub application_support_dir: PathBuf,
     pub query_log: PathBuf,
     pub cache_dir: PathBuf,
@@ -171,28 +172,30 @@ impl RuntimeLayout {
             .map(PathBuf::from)
             .map(|path| resolve_compatible(&cwd, &path, &inputs.home))
             .transpose()?;
-        let (application_support_dir, cache_dir, runtime_dir) = if let Some(base) = explicit_home {
-            (base.clone(), base.clone(), base)
-        } else {
-            if let Platform::Unsupported(platform) = inputs.platform {
-                return Err(LayoutError::UnsupportedPlatform(platform));
-            }
-            if inputs.home.as_os_str().is_empty() {
-                return Err(LayoutError::MissingHome);
-            }
-            require_absolute("HOME", &inputs.home)?;
-            require_absolute("TMPDIR", &inputs.temporary_directory)?;
-            let home = resolve_compatible(&cwd, &inputs.home, &inputs.home)?;
-            let temporary_directory =
-                resolve_compatible(&cwd, &inputs.temporary_directory, &inputs.home)?;
-            (
-                home.join("Library")
-                    .join("Application Support")
-                    .join("yams"),
-                home.join("Library/Caches/yams"),
-                temporary_directory.join(format!("yams-{}", inputs.uid)),
-            )
-        };
+        let (discovery_home, application_support_dir, cache_dir, runtime_dir) =
+            if let Some(base) = explicit_home {
+                (base.clone(), base.clone(), base.clone(), base)
+            } else {
+                if let Platform::Unsupported(platform) = inputs.platform {
+                    return Err(LayoutError::UnsupportedPlatform(platform));
+                }
+                if inputs.home.as_os_str().is_empty() {
+                    return Err(LayoutError::MissingHome);
+                }
+                require_absolute("HOME", &inputs.home)?;
+                require_absolute("TMPDIR", &inputs.temporary_directory)?;
+                let home = resolve_compatible(&cwd, &inputs.home, &inputs.home)?;
+                let temporary_directory =
+                    resolve_compatible(&cwd, &inputs.temporary_directory, &inputs.home)?;
+                (
+                    home.clone(),
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("yams"),
+                    home.join("Library/Caches/yams"),
+                    temporary_directory.join(format!("yams-{}", inputs.uid)),
+                )
+            };
         let store_dir = cache_dir.join("rust-v1");
         let service_socket = environment
             .service_socket()
@@ -211,6 +214,7 @@ impl RuntimeLayout {
         };
         Ok(Self {
             cwd,
+            discovery_home,
             query_log: application_support_dir.join("queries.jsonl"),
             indexes_dir: store_dir.join("indexes"),
             vectors_path: store_dir.join("vectors.sqlite3"),

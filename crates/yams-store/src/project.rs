@@ -7,22 +7,18 @@ use std::path::{Path, PathBuf};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use rustix::fs::{self as rfs, FileType, Mode, OFlags};
+use rustix::fs::{self as rfs, FileType, Mode};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::home::StoreHome;
 use crate::schema::{
     MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION, create_project_schema, has_persistent_schema,
-    migrate_project_schema_with_hook, project_schema_is_current, project_schema_matches_version,
+    migrate_project_schema_with_hook, open_immutable, project_schema_is_current,
+    project_schema_matches_version, validate_integrity,
 };
-use crate::secure::{DatabaseState, NoHooks, OpenHooks, SecureStoreDirectory, immutable_uri};
-
-const PROJECT_DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
+use crate::secure::{DatabaseState, NoHooks, OpenHooks, SecureStoreDirectory};
+use yams_fs::DIRECTORY_FLAGS as PROJECT_DIRECTORY_FLAGS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PathKind {
@@ -578,21 +574,6 @@ fn sanitize_basename(value: &str) -> String {
     sanitized
 }
 
-fn open_immutable(path: &Path, operation: &'static str) -> Result<Connection, StoreError> {
-    // SQLite's immutable URI deliberately skips locking and change detection.
-    // Callers reach this only with a pinned, owner-private, single-link file,
-    // no recovery sidecars, and the documented same-UID serialization trust.
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_URI
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    Connection::open_with_flags(immutable_uri(path), flags).map_err(|source| StoreError::Database {
-        operation,
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
 fn validate_project_database(
     connection: &Connection,
     path: &Path,
@@ -708,38 +689,6 @@ fn validate_metadata_stamp(
         });
     }
     Ok(u32::try_from(version).expect("accepted project schema versions fit u32"))
-}
-
-fn validate_integrity(connection: &Connection, path: &Path) -> Result<(), StoreError> {
-    let mut statement = connection
-        .prepare("PRAGMA integrity_check")
-        .map_err(|source| StoreError::Database {
-            operation: "prepare full project integrity check",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|source| StoreError::Database {
-            operation: "run full project integrity check",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let mut findings = Vec::new();
-    for row in rows {
-        findings.push(row.map_err(|source| StoreError::Database {
-            operation: "read full project integrity result",
-            path: path.to_path_buf(),
-            source,
-        })?);
-    }
-    if findings.len() != 1 || findings[0] != "ok" {
-        return Err(StoreError::Integrity {
-            path: path.to_path_buf(),
-            detail: findings.join("; "),
-        });
-    }
-    Ok(())
 }
 
 fn validate_foreign_keys(connection: &Connection, path: &Path) -> Result<(), StoreError> {

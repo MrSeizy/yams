@@ -594,3 +594,57 @@ fn checker_validates_replacement_chains_and_ignores_fenced_examples() {
         "requires historical status"
     ));
 }
+
+#[test]
+fn symlinked_pages_directory_or_index_fail_preflight_without_creating_a_lock() {
+    // A symlinked pages/ directory is refused before lock acquisition.
+    let tmp = tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir(&corpus).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(
+        elsewhere.join("alpha.md"),
+        good("alpha", "A summary", "fact"),
+    )
+    .unwrap();
+    fs::write(
+        corpus.join("INDEX.md"),
+        format!("Preamble.\n{BEGIN_MARKER}\nold\n{END_MARKER}\nFooter.\n"),
+    )
+    .unwrap();
+    symlink(&elsewhere, corpus.join("pages")).unwrap();
+
+    let report = check_wiki(&corpus).unwrap();
+    assert!(
+        has(&report.failures, "is a symlink"),
+        "{:?}",
+        report.failures
+    );
+    assert!(!corpus.join(".write.lock").exists());
+
+    // A symlinked INDEX.md is refused before lock acquisition.
+    let tmp = tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(corpus.join("pages")).unwrap();
+    fs::write(
+        corpus.join("pages/alpha.md"),
+        good("alpha", "A summary", "fact"),
+    )
+    .unwrap();
+    let elsewhere_index = tmp.path().join("elsewhere-index.md");
+    fs::write(
+        &elsewhere_index,
+        format!("Preamble.\n{BEGIN_MARKER}\nold\n{END_MARKER}\nFooter.\n"),
+    )
+    .unwrap();
+    symlink(&elsewhere_index, corpus.join("INDEX.md")).unwrap();
+
+    let report = check_wiki(&corpus).unwrap();
+    assert!(
+        has(&report.failures, "is a symlink"),
+        "{:?}",
+        report.failures
+    );
+    assert!(!corpus.join(".write.lock").exists());
+}

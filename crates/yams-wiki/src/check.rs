@@ -5,10 +5,11 @@ use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
-use rustix::fs::{self as rfs, Access, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, Access, AtFlags, Dir, FileType, Mode, Stat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -19,15 +20,7 @@ use crate::lock::{
 };
 use crate::schema::{is_iso_date, is_python_whitespace, scalar_problem};
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
+use yams_fs::{DIRECTORY_FLAGS, READ_ONLY_FILE_FLAGS as FILE_FLAGS};
 const INDEX_NAME: &str = "INDEX.md";
 const PAGES_NAME: &str = "pages";
 const SIZE_NOTE: usize = 12_288;
@@ -190,7 +183,7 @@ pub fn check_wiki(corpus: &Path) -> Result<WikiCheckReport, CheckError> {
 
 trait Preflight {
     fn metadata(&mut self, path: &Path) -> std::io::Result<std::fs::Metadata> {
-        std::fs::metadata(path)
+        std::fs::symlink_metadata(path)
     }
 
     fn accessible(&mut self, path: &Path, access: Access) -> bool {
@@ -247,6 +240,9 @@ fn check_wiki_with(
 fn preflight_failure(corpus: &Path, preflight: &mut impl Preflight) -> Option<String> {
     let pages = corpus.join(PAGES_NAME);
     match preflight.metadata(&pages) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Some(format!("{} is a symlink — refused", pages.display()));
+        }
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             return Some(format!("{} does not exist", pages.display()));
@@ -261,6 +257,9 @@ fn preflight_failure(corpus: &Path, preflight: &mut impl Preflight) -> Option<St
     }
     let index = corpus.join(INDEX_NAME);
     match preflight.metadata(&index) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Some(format!("{} is a symlink — refused", index.display()));
+        }
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
             return Some(format!("{} does not exist", index.display()));
@@ -289,11 +288,30 @@ fn failed_report(failure: String) -> WikiCheckReport {
 /// `[[slug|alias]]` and `[[slug#heading]]` resolve to `slug`. Embeds
 /// (`![[...]]`) and block references (`[[slug#^id]]`) are not links in the
 /// Yams graph and yield no target.
+static WIKILINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[\[([a-z0-9-]+)(?:#([^\]|]*))?(?:\|[^\]]*)?\]\]").expect("constant regex")
+});
+static EMBED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"!\[\[[^\]]+\]\]").expect("constant regex"));
+static BLOCK_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[\[[a-z0-9-]+#\^[^\]|]*(?:\|[^\]]*)?\]\]").expect("constant regex")
+});
+static BLOCK_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)\s\^[a-zA-Z0-9-]+\s*$").expect("constant regex"));
+static ANY_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[\[([^\]]+)\]\]").expect("constant regex"));
+static SLUG_SHAPE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9-]+$").expect("constant regex"));
+static INDEX_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(pages/([^)]+\.md)\)").expect("constant regex"));
+static LINE_REF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+\.py:\d+").expect("constant regex"));
+static FENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)```.*?```|~~~.*?~~~").expect("constant regex"));
+
 pub(crate) fn wikilink_targets(source: &str) -> Vec<String> {
-    let wikilink =
-        Regex::new(r"\[\[([a-z0-9-]+)(?:#([^\]|]*))?(?:\|[^\]]*)?\]\]").expect("constant regex");
     let mut targets = Vec::new();
-    for captures in wikilink.captures_iter(source) {
+    for captures in WIKILINK_RE.captures_iter(source) {
         let whole = captures.get(0).expect("capture");
         if whole.start() > 0 && source.as_bytes()[whole.start() - 1] == b'!' {
             continue; // embed, not a link
@@ -320,17 +338,16 @@ pub struct WikiCompatReport {
 /// highlights, inline tags, `%%` comments, alias/heading links) are not
 /// flagged.
 pub fn compat_wiki(path: &Path) -> Result<WikiCompatReport, CheckError> {
-    let snapshot = capture_wiki(path)?;
+    let snapshot = capture_existing_wiki(path)?;
     Ok(compat_snapshot(&snapshot))
 }
 
 pub(crate) fn compat_snapshot(snapshot: &WikiSnapshot) -> WikiCompatReport {
-    let embed = Regex::new(r"!\[\[[^\]]+\]\]").expect("constant regex");
-    let block_ref =
-        Regex::new(r"\[\[[a-z0-9-]+#\^[^\]|]*(?:\|[^\]]*)?\]\]").expect("constant regex");
-    let block_id = Regex::new(r"(?m)\s\^[a-zA-Z0-9-]+\s*$").expect("constant regex");
-    let any_link = Regex::new(r"\[\[([^\]]+)\]\]").expect("constant regex");
-    let slug_shape = Regex::new(r"^[a-z0-9-]+$").expect("constant regex");
+    let embed = &*EMBED_RE;
+    let block_ref = &*BLOCK_REF_RE;
+    let block_id = &*BLOCK_ID_RE;
+    let any_link = &*ANY_LINK_RE;
+    let slug_shape = &*SLUG_SHAPE_RE;
 
     let mut violations = Vec::new();
     let mut page_count = 0;
@@ -434,26 +451,31 @@ pub fn validate_wiki(snapshot: &WikiSnapshot) -> WikiCheckReport {
         .filter_map(|name| name.strip_suffix(".md"))
         .collect::<BTreeSet<_>>();
 
+    let mut indexed_names = HashSet::new();
+    let mut broken_index_links = Vec::new();
+    for captures in INDEX_LINK_RE.captures_iter(index) {
+        let name = captures.get(1).expect("capture").as_str();
+        indexed_names.insert(name);
+        if !page_files.contains(name) {
+            broken_index_links.push(name);
+        }
+    }
     for name in &page_files {
-        if !index.contains(&format!("(pages/{name})")) {
+        if !indexed_names.contains(name) {
             failures.push(format!(
                 "pages/{name} is not listed in INDEX.md (orphan page)"
             ));
         }
     }
-    let index_link = Regex::new(r"\(pages/([^)]+\.md)\)").expect("constant regex");
-    for captures in index_link.captures_iter(index) {
-        let name = captures.get(1).expect("capture").as_str();
-        if !page_files.contains(name) {
-            failures.push(format!("INDEX.md links pages/{name}, which does not exist"));
-        }
+    for name in broken_index_links {
+        failures.push(format!("INDEX.md links pages/{name}, which does not exist"));
     }
 
     let mut linked_from_elsewhere = HashSet::new();
     let mut valid_pages = Vec::new();
     let mut replacements = std::collections::BTreeMap::new();
     let mut statuses = std::collections::BTreeMap::new();
-    let line_ref = Regex::new(r"[A-Za-z0-9_./-]+\.py:\d+").expect("constant regex");
+    let line_ref = &*LINE_REF_RE;
     for page in &snapshot.pages {
         let Some(name) = page.name.to_str() else {
             continue;
@@ -764,12 +786,30 @@ fn capture_page(
     if opened != candidate || !opened.kind.is_file() {
         return Err(raced(path, "page changed while opening"));
     }
+    if opened.size > crate::MAX_STORED_FILE_BYTES {
+        return Ok(CapturedPageOutcome::Unreadable(format!(
+            "page exceeds maximum readable size of {} bytes",
+            crate::MAX_STORED_FILE_BYTES
+        )));
+    }
     let mut file = File::from(fd);
     let mut bytes = Vec::new();
     let read = if hooks.fail_page_read(path) {
         Err(std::io::Error::other("injected page read failure"))
     } else {
-        file.read_to_end(&mut bytes).map(|_| ())
+        file.by_ref()
+            .take(crate::MAX_STORED_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .and_then(|_| {
+                if bytes.len() as u64 > crate::MAX_STORED_FILE_BYTES {
+                    Err(std::io::Error::other(format!(
+                        "page exceeds maximum readable size of {} bytes",
+                        crate::MAX_STORED_FILE_BYTES
+                    )))
+                } else {
+                    Ok(())
+                }
+            })
     };
     if let Err(error) = read {
         let after = descriptor_state(&file, path, "reinspect unreadable page")?;
@@ -803,14 +843,22 @@ fn capture_index(
     if opened != candidate {
         return Err(raced(path, "index changed while opening"));
     }
+    if opened.size > crate::MAX_STORED_FILE_BYTES {
+        return Err(unsafe_error(path, "index exceeds maximum readable size"));
+    }
     let mut file = File::from(fd);
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.by_ref()
+        .take(crate::MAX_STORED_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| CheckError::Io {
             operation: "read",
             path: path.to_path_buf(),
             detail: error.to_string(),
         })?;
+    if bytes.len() as u64 > crate::MAX_STORED_FILE_BYTES {
+        return Err(unsafe_error(path, "index exceeds maximum readable size"));
+    }
     let after = descriptor_state(&file, path, "reinspect")?;
     let named = named_state(parent, INDEX_NAME, path, "reinspect name")?;
     if after != candidate || named != candidate || after.size != bytes.len() as u64 {
@@ -1072,8 +1120,7 @@ fn logical_lines(source: &str) -> Vec<&str> {
 }
 
 fn strip_line_ref_exemptions(source: &str) -> String {
-    let fence = Regex::new(r"(?s)```.*?```|~~~.*?~~~").expect("constant regex");
-    let without_fences = fence.replace_all(source, "");
+    let without_fences = FENCE_RE.replace_all(source, "");
     let mut output = String::new();
     let mut cursor = 0;
     while cursor < without_fences.len() {

@@ -124,6 +124,19 @@ fn unquote(value: &str) -> &str {
 /// Parses only a leading, unambiguous scalar frontmatter block.
 pub fn parse_frontmatter(source: &str) -> ParsedPage {
     let parse_source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let Some(after_opener) = parse_source.strip_prefix("---") else {
+        return ParsedPage::default_with_source(source);
+    };
+    if !after_opener.is_empty()
+        && !after_opener.starts_with('\n')
+        && !after_opener.starts_with('\r')
+        && after_opener
+            .chars()
+            .next()
+            .is_none_or(|ch| explicit_separator_len(ch).is_none())
+    {
+        return ParsedPage::default_with_source(source);
+    }
     let lines = lines_with_separators(parse_source);
 
     if lines.first().is_none_or(|line| line.content != "---") {

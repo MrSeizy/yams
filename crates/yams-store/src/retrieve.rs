@@ -87,7 +87,7 @@ impl<'project> RetrievalSnapshot<'project> {
         // Search opens existing indexes read-only. Released v2 indexes have no
         // replacement metadata until an explicit index pass migrates them.
         // Do not hide a missing supersessions table in a current v3 index.
-        let replacement = if schema_version == 2 {
+        let replacement = if schema_version < 3 {
             "NULL"
         } else {
             "(SELECT replacement FROM supersessions WHERE supersessions.path = docs.path)"

@@ -19,6 +19,7 @@ hf-hub.workspace = true
 rustix.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+yams-fs = { path = "../yams-fs" }
 
 [dev-dependencies]
 # Self-dependency so this crate's own integration tests (crates/yams-embed/tests/)

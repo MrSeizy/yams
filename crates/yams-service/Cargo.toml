@@ -11,15 +11,16 @@ publish = false
 workspace = true
 
 [dependencies]
-chrono = "0.4.45"
 yams-cli = { path = "../yams-cli" }
 yams-embed = { path = "../yams-embed" }
+yams-fs = { path = "../yams-fs" }
 yams-protocol = { path = "../yams-protocol" }
 yams-runtime = { path = "../yams-runtime" }
 rustix.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 yams-core = { path = "../yams-core" }
 yams-store = { path = "../yams-store" }
 serde_json.workspace = true

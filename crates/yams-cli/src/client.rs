@@ -8,12 +8,12 @@ use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
 use yams_protocol::peer::{PeerCredentialProvider, SystemPeerCredentials, validate_peer_with};
 use yams_protocol::{
-    ADMISSION_TIMEOUT, Accepted, COMPLETION_TIMEOUT, Completed, FrameReader, MAX_RESPONSE_BYTES,
-    Message, OperationKind, ProtocolError, Rejected, Request, ServiceOperation, decode_response,
-    exchange_request_with_deadline,
+    ADMISSION_TIMEOUT, Accepted, COMPLETION_TIMEOUT, Completed, Message, OperationKind,
+    ProtocolError, Rejected, Request, ServiceOperation, exchange_request_with_deadline,
 };
+use yams_runtime::receive_completion;
 
-use crate::{DirectCompletion, DirectOperation, DirectRequest, RuntimeLayout};
+use crate::{DirectCompletion, DirectOperation, DirectRequest, Fault, RuntimeLayout};
 
 const HANDSHAKE_TIMEOUT: Duration = ADMISSION_TIMEOUT;
 
@@ -64,6 +64,12 @@ where
     C: Connector,
     P: PeerCredentialProvider,
 {
+    if matches!(
+        request.operation,
+        DirectOperation::Brief | DirectOperation::Write
+    ) {
+        return None;
+    }
     if request
         .query
         .as_ref()
@@ -72,28 +78,29 @@ where
         return None;
     }
 
+    let json = request.json;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut stream = match connector.connect(&layout.service_socket, deadline) {
         ConnectOutcome::Connected(stream) => stream,
         ConnectOutcome::Absent => return None,
         ConnectOutcome::Failed(error) => {
-            return operational(format!("service connection failed: {error}"));
+            return operational(format!("service connection failed: {error}"), json);
         }
     };
     if let Err(error) = validate_peer_with(&stream, peer) {
-        return operational(format!("service peer rejected: {error}"));
+        return operational(format!("service peer rejected: {error}"), json);
     }
     let operation = match service_operation(request) {
         Some(operation) => operation,
-        None => return operational("service request could not be encoded"),
+        None => return operational("service request could not be encoded", json),
     };
     let argv = match request_argv(request) {
         Some(argv) => argv,
-        None => return operational("service request could not be encoded"),
+        None => return operational("service request could not be encoded", json),
     };
     let cwd = match layout.cwd.to_str() {
         Some(cwd) => cwd.to_owned(),
-        None => return operational("working directory is not valid UTF-8"),
+        None => return operational("working directory is not valid UTF-8", json),
     };
     let request = Request {
         operation,
@@ -103,11 +110,14 @@ where
     let accepted = match exchange_request_with_deadline(&mut stream, &request, deadline) {
         Ok(Message::Accepted(Accepted { request_id })) => request_id,
         Ok(Message::Rejected(Rejected { code, message })) => {
-            return operational(format!("service rejected request ({code}): {message}"));
+            return operational(
+                format!("service rejected request ({code}): {message}"),
+                json,
+            );
         }
-        Ok(_) => return operational("service did not accept request"),
+        Ok(_) => return operational("service did not accept request", json),
         Err(ProtocolError::FrameDeadlineExceeded) => return None,
-        Err(error) => return operational(format!("service acceptance failed: {error}")),
+        Err(error) => return operational(format!("service acceptance failed: {error}"), json),
     };
     match receive_completion(&mut stream, Instant::now() + COMPLETION_TIMEOUT) {
         Ok(Message::Completed(Completed {
@@ -120,73 +130,19 @@ where
             stdout,
             stderr,
         })),
-        Ok(Message::Completed(_)) => operational("service completion request ID did not match"),
-        Ok(_) => operational("service sent an invalid completion"),
-        Err(error) => operational(format!("service completion failed: {error}")),
+        Ok(Message::Completed(_)) => {
+            operational("service completion request ID did not match", json)
+        }
+        Ok(_) => operational("service sent an invalid completion", json),
+        Err(error) => operational(format!("service completion failed: {error}"), json),
     }
 }
 
-fn receive_completion(
-    stream: &mut UnixStream,
-    deadline: Instant,
-) -> Result<Message, ProtocolError> {
-    use std::io::Read;
-
-    stream
-        .set_nonblocking(true)
-        .map_err(|error| ProtocolError::Io(error.kind()))?;
-    let mut reader = FrameReader::new(MAX_RESPONSE_BYTES);
-    let mut buffer = [0_u8; 8 * 1024];
-    loop {
-        if let Some(frame) = reader.frame() {
-            let message = decode_response(frame);
-            let _ = stream.set_nonblocking(false);
-            return message;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let _ = stream.set_nonblocking(false);
-            return Err(ProtocolError::FrameDeadlineExceeded);
-        }
-        let timeout = Timespec {
-            tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
-            tv_nsec: remaining.subsec_nanos().into(),
-        };
-        let mut descriptors = [PollFd::new(&*stream, PollFlags::IN)];
-        match poll(&mut descriptors, Some(&timeout)) {
-            Ok(0) => {
-                let _ = stream.set_nonblocking(false);
-                return Err(ProtocolError::FrameDeadlineExceeded);
-            }
-            Ok(_) => match stream.read(&mut buffer) {
-                Ok(0) => {
-                    let _ = stream.set_nonblocking(false);
-                    return Err(ProtocolError::TruncatedFrame);
-                }
-                Ok(count) => {
-                    if let Err(error) = reader.feed(&buffer[..count]) {
-                        let _ = stream.set_nonblocking(false);
-                        return Err(error);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => {
-                    let _ = stream.set_nonblocking(false);
-                    return Err(ProtocolError::Io(error.kind()));
-                }
-            },
-            Err(Errno::INTR) => {}
-            Err(error) => {
-                let _ = stream.set_nonblocking(false);
-                return Err(ProtocolError::Io(io::Error::from(error).kind()));
-            }
-        }
-    }
-}
-
-fn operational(message: impl Into<String>) -> Option<Result<DirectCompletion, DirectCompletion>> {
-    Some(Err(DirectCompletion::operational(message.into())))
+fn operational(
+    message: impl Into<String>,
+    json: bool,
+) -> Option<Result<DirectCompletion, DirectCompletion>> {
+    Some(Err(Fault::other(message).into_completion(json)))
 }
 
 fn exit_code_from_service(exit_code: u8) -> yams_core::ExitCode {
@@ -211,6 +167,9 @@ fn connect_system(path: &Path, deadline: Instant) -> ConnectOutcome {
         Ok(socket) => socket,
         Err(error) => return ConnectOutcome::Failed(error.into()),
     };
+    if let Err(error) = rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC) {
+        return ConnectOutcome::Failed(error.into());
+    }
     if let Err(error) = rustix::io::ioctl_fionbio(&socket, true) {
         return ConnectOutcome::Failed(error.into());
     }
@@ -288,7 +247,7 @@ fn service_operation(request: &DirectRequest) -> Option<ServiceOperation> {
         DirectOperation::Stats => OperationKind::Stats,
         DirectOperation::Projects => OperationKind::Projects,
         DirectOperation::Gc => OperationKind::Gc,
-        DirectOperation::Write => return None,
+        DirectOperation::Write | DirectOperation::Brief => return None,
     };
     Some(ServiceOperation {
         kind,
@@ -312,7 +271,7 @@ fn request_argv(request: &DirectRequest) -> Option<Vec<String>> {
     match request.operation {
         DirectOperation::Search => {}
         DirectOperation::All => argv.push("--all".into()),
-        DirectOperation::Write => return None,
+        DirectOperation::Write | DirectOperation::Brief => return None,
         DirectOperation::Index => argv.push("--index".into()),
         DirectOperation::Stats => argv.push("--stats".into()),
         DirectOperation::Projects => argv.push("--projects".into()),

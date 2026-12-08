@@ -11,10 +11,11 @@ publish = false
 workspace = true
 
 [dependencies]
-chrono = "0.4.45"
+chrono.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 yams-core = { path = "../yams-core" }
+yams-fs = { path = "../yams-fs" }
 regex.workspace = true
 rustix.workspace = true
 serde.workspace = true

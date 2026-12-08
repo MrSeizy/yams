@@ -1,5 +1,6 @@
 //! Structural schema and mutation support for the shared memory wiki.
 
+mod brief;
 mod capabilities;
 mod check;
 mod durable;
@@ -12,6 +13,14 @@ mod read;
 mod schema;
 mod write;
 
+/// Safety ceiling for reading existing wiki files (16 MiB) so oversized stored
+/// pages (> `yams_core::MAX_FILE_BYTES`) can still be updated without risking OOM.
+pub(crate) const MAX_STORED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub use brief::{
+    BriefError, BriefOptions, BriefReport, DEFAULT_BRIEF_BYTES, MAX_BRIEF_BYTES, MIN_BRIEF_BYTES,
+    brief_snapshot, brief_wiki,
+};
 pub use capabilities::{Capabilities, CapabilityContracts, capabilities};
 pub use check::{
     CapturedPage, CapturedPageOutcome, CheckError, WikiCheckReport, WikiCompatReport, WikiSnapshot,

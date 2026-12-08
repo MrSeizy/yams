@@ -6,7 +6,7 @@
 /models/
 /indexes/
 /.agents/
-/.claude/
+.claude/
 /docs/superpowers/
 /docs/handoffs/
 /CLAUDE.md

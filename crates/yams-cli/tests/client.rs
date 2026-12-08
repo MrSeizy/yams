@@ -31,6 +31,7 @@ fn search_request(query: &str) -> DirectRequest {
         explain: false,
         min_score: None,
         max_gap: None,
+        brief: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn index_request(project: &Path) -> DirectRequest {
         explain: false,
         min_score: None,
         max_gap: None,
+        brief: None,
     }
 }
 
@@ -55,6 +57,7 @@ fn layout(cwd: PathBuf, socket: PathBuf) -> RuntimeLayout {
     let store = base.join("rust-v1");
     RuntimeLayout {
         cwd,
+        discovery_home: base.clone(),
         application_support_dir: base.clone(),
         query_log: base.join("queries.jsonl"),
         cache_dir: base.clone(),
@@ -414,6 +417,19 @@ impl Connector for CountingConnector {
         self.0.fetch_add(1, Ordering::SeqCst);
         ConnectOutcome::Absent
     }
+}
+
+#[test]
+fn wiki_operations_are_service_ineligible_before_connecting() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connector = CountingConnector(Arc::clone(&connections));
+    let runtime = layout(PathBuf::from("/tmp"), PathBuf::from("/unused"));
+    for operation in [DirectOperation::Brief, DirectOperation::Write] {
+        let mut request = search_request("");
+        request.operation = operation;
+        assert!(try_service_with(&request, &runtime, &connector, &SystemPeerCredentials).is_none());
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 
 #[test]

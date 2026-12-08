@@ -88,11 +88,15 @@ impl OperationKind {
 impl ServiceOperation {
     /// Derive a typed operation from debug argv. `--write` becomes [`None`].
     pub fn from_argv(argv: &[String]) -> Option<Self> {
-        if argv.iter().any(|argument| argument == "--write") {
+        if argv
+            .iter()
+            .take_while(|argument| argument.as_str() != "--")
+            .any(|argument| argument == "--write")
+        {
             return None;
         }
         let mut kind = OperationKind::Search;
-        let mut query = String::new();
+        let mut query_parts: Vec<String> = Vec::new();
         let mut k = String::from("5");
         let mut json = false;
         let mut full = false;
@@ -106,7 +110,7 @@ impl ServiceOperation {
         while index < argv.len() {
             let argument = &argv[index];
             if after_separator {
-                query = argument.clone();
+                query_parts.push(argument.clone());
                 index += 1;
                 continue;
             }
@@ -139,14 +143,14 @@ impl ServiceOperation {
                     index += 1;
                     project = argv.get(index).cloned();
                 }
-                value if !value.starts_with('-') => query = value.to_owned(),
+                value if !value.starts_with('-') => query_parts.push(value.to_owned()),
                 _ => {}
             }
             index += 1;
         }
         Some(Self {
             kind,
-            query,
+            query: query_parts.join(" "),
             k,
             json,
             full,

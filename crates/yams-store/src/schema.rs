@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
 use crate::home::StoreHome;
 use crate::project::StoreError;
@@ -139,18 +139,42 @@ pub(crate) fn project_schema_is_current(connection: &Connection) -> Result<bool,
     project_schema_matches_version(connection, SCHEMA_VERSION)
 }
 
-pub(crate) fn project_schema_matches_version(
-    connection: &Connection,
+fn reference_project_objects(
     version: u32,
-) -> Result<bool, rusqlite::Error> {
+) -> Result<Option<&'static [SchemaObject]>, rusqlite::Error> {
+    static V1: OnceLock<Vec<SchemaObject>> = OnceLock::new();
+    static V2: OnceLock<Vec<SchemaObject>> = OnceLock::new();
+    static V3: OnceLock<Vec<SchemaObject>> = OnceLock::new();
+
+    let cell = match version {
+        MIGRATABLE_SCHEMA_VERSION => &V1,
+        2 => &V2,
+        SCHEMA_VERSION => &V3,
+        _ => return Ok(None),
+    };
+    if let Some(objects) = cell.get() {
+        return Ok(Some(objects.as_slice()));
+    }
     let reference = Connection::open_in_memory()?;
     match version {
         MIGRATABLE_SCHEMA_VERSION => create_project_v1_objects(&reference)?,
         2 => create_project_v2_objects(&reference)?,
         SCHEMA_VERSION => create_project_objects(&reference)?,
-        _ => return Ok(false),
+        _ => return Ok(None),
     }
-    Ok(schema_objects(connection)? == schema_objects(&reference)?)
+    let objects = schema_objects(&reference)?;
+    let _ = cell.set(objects);
+    Ok(cell.get().map(Vec::as_slice))
+}
+
+pub(crate) fn project_schema_matches_version(
+    connection: &Connection,
+    version: u32,
+) -> Result<bool, rusqlite::Error> {
+    let Some(expected) = reference_project_objects(version)? else {
+        return Ok(false);
+    };
+    Ok(schema_objects(connection)?.as_slice() == expected)
 }
 
 pub(crate) fn migrate_project_schema_with_hook(
@@ -185,9 +209,20 @@ pub(crate) fn has_persistent_schema(connection: &Connection) -> Result<bool, rus
 }
 
 fn vector_schema_is_current(connection: &Connection) -> Result<bool, rusqlite::Error> {
-    let reference = Connection::open_in_memory()?;
-    reference.execute_batch(VECTOR_SCHEMA)?;
-    Ok(schema_objects(connection)? == schema_objects(&reference)?)
+    static VECTOR_REF: OnceLock<Vec<SchemaObject>> = OnceLock::new();
+    let expected = if let Some(objects) = VECTOR_REF.get() {
+        objects.as_slice()
+    } else {
+        let reference = Connection::open_in_memory()?;
+        reference.execute_batch(VECTOR_SCHEMA)?;
+        let objects = schema_objects(&reference)?;
+        let _ = VECTOR_REF.set(objects);
+        VECTOR_REF
+            .get()
+            .expect("vector reference schema initialized")
+            .as_slice()
+    };
+    Ok(schema_objects(connection)?.as_slice() == expected)
 }
 
 fn schema_objects(connection: &Connection) -> Result<Vec<SchemaObject>, rusqlite::Error> {
@@ -221,9 +256,62 @@ pub fn open_vectors(home: &StoreHome) -> Result<Connection, StoreError> {
     open_vectors_with_hooks(home, &mut NoHooks)
 }
 
-/// Opens the vector cache for search without a full `PRAGMA integrity_check`.
+/// Opens the vector cache for search using a lock-free read-only WAL connection
+/// when the cache already exists, falling back to writer initialization only if
+/// the cache has not been created yet.
 pub fn open_vectors_for_search(home: &StoreHome) -> Result<Connection, StoreError> {
-    open_vectors_with(home, &mut NoHooks, false)
+    let directory = SecureStoreDirectory::for_vectors(home)?;
+    let filename = home
+        .vectors_path()
+        .file_name()
+        .expect("vectors path always has a filename")
+        .to_owned();
+    let database = directory.prepare_database_without_sidecar_check(&filename)?;
+    if database.state() == DatabaseState::Empty {
+        return open_vectors_with(home, &mut NoHooks, false);
+    }
+    let path = database.path().to_path_buf();
+    let (write_version, read_version) = database.sqlite_journal_versions()?;
+    if (write_version, read_version) != (2, 2) {
+        return Err(StoreError::UnexpectedJournalMode {
+            path: database.path().to_path_buf(),
+            expected: "wal",
+            found: format!("header versions {write_version}/{read_version}"),
+        });
+    }
+    let sidecars = directory.pin_wal_reader_sidecars(database.name())?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection =
+        Connection::open_with_flags(&path, flags).map_err(|source| StoreError::Database {
+            operation: "open vector store for search",
+            path: path.clone(),
+            source,
+        })?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|source| StoreError::Database {
+            operation: "configure vector search busy timeout",
+            path: path.clone(),
+            source,
+        })?;
+    if let Err(error) = validate_vector_structure(&connection, &path) {
+        if let StoreError::Database {
+            source: rusqlite::Error::SqliteFailure(ffi, _),
+            ..
+        } = &error
+            && ffi.code == rusqlite::ErrorCode::ReadOnly
+        {
+            return Err(StoreError::UnsafeSidecar {
+                path: PathBuf::from(appended_name(path.as_os_str(), "-wal")),
+            });
+        }
+        return Err(error);
+    }
+    database.revalidate(&directory)?;
+    sidecars.revalidate(&directory, database.name())?;
+    Ok(connection)
 }
 
 fn open_vectors_with_hooks(
@@ -382,6 +470,13 @@ fn open_vectors_with(
             found: journal_mode,
         });
     }
+    connection
+        .execute_batch("PRAGMA synchronous = NORMAL;")
+        .map_err(|source| StoreError::Database {
+            operation: "configure vector WAL synchronous mode",
+            path: path.clone(),
+            source,
+        })?;
     let (write_version, read_version) = database.sqlite_journal_versions()?;
     if (write_version, read_version) != (2, 2) {
         return Err(StoreError::UnexpectedJournalMode {
@@ -420,7 +515,10 @@ fn open_vectors_with(
     Ok(connection)
 }
 
-fn open_immutable(path: &Path, operation: &'static str) -> Result<Connection, StoreError> {
+pub(crate) fn open_immutable(
+    path: &Path,
+    operation: &'static str,
+) -> Result<Connection, StoreError> {
     // SQLite's immutable URI deliberately skips locking and change detection.
     // Callers reach this only with a pinned, owner-private, single-link file,
     // no recovery sidecars, and the documented same-UID serialization trust.
@@ -444,7 +542,7 @@ fn validate_vector_database_with(
     if full_integrity {
         validate_integrity(connection, path)?;
     }
-    validate_foreign_keys(connection, path)
+    Ok(())
 }
 
 fn validate_vector_structure(connection: &Connection, path: &Path) -> Result<(), StoreError> {
@@ -473,7 +571,7 @@ fn vector_table_exists(connection: &Connection) -> Result<bool, rusqlite::Error>
     )
 }
 
-fn validate_integrity(connection: &Connection, path: &Path) -> Result<(), StoreError> {
+pub(crate) fn validate_integrity(connection: &Connection, path: &Path) -> Result<(), StoreError> {
     let mut statement = connection
         .prepare("PRAGMA integrity_check")
         .map_err(|source| StoreError::Database {
@@ -500,36 +598,6 @@ fn validate_integrity(connection: &Connection, path: &Path) -> Result<(), StoreE
         return Err(StoreError::Integrity {
             path: path.to_path_buf(),
             detail: findings.join("; "),
-        });
-    }
-    Ok(())
-}
-
-fn validate_foreign_keys(connection: &Connection, path: &Path) -> Result<(), StoreError> {
-    let finding = connection
-        .query_row(
-            "SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check LIMIT 1",
-            [],
-            |row| {
-                Ok(format!(
-                    "table={} rowid={} parent={} foreign-key={}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?
-                ))
-            },
-        )
-        .optional()
-        .map_err(|source| StoreError::Database {
-            operation: "run vector foreign-key check",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if let Some(detail) = finding {
-        return Err(StoreError::Integrity {
-            path: path.to_path_buf(),
-            detail: format!("foreign_key_check: {detail}"),
         });
     }
     Ok(())

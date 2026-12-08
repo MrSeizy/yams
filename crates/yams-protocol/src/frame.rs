@@ -419,7 +419,7 @@ where
             Ok(0) => return Err(ProtocolError::Io(io::ErrorKind::WriteZero)),
             Ok(count) => {
                 written += count;
-                if Instant::now() >= deadline {
+                if written < input.len() && Instant::now() >= deadline {
                     return Err(ProtocolError::FrameDeadlineExceeded);
                 }
             }
@@ -604,7 +604,7 @@ where
             Ok(0) => return Err(ProtocolError::TruncatedFrame),
             Ok(count) => {
                 filled += count;
-                if Instant::now() >= deadline {
+                if filled < output.len() && Instant::now() >= deadline {
                     return Err(ProtocolError::FrameDeadlineExceeded);
                 }
             }
@@ -642,9 +642,6 @@ fn write_all_nonblocking_with_deadline(
             Err(error) => return Err(ProtocolError::Io(error.kind())),
         }
     }
-    if std::time::Instant::now() >= deadline {
-        return Err(ProtocolError::FrameDeadlineExceeded);
-    }
     Ok(())
 }
 
@@ -665,9 +662,6 @@ fn read_frame_nonblocking_with_deadline(
             Ok(0) => return Err(ProtocolError::TruncatedFrame),
             Ok(count) => {
                 if reader.feed(&buffer[..count])? {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(ProtocolError::FrameDeadlineExceeded);
-                    }
                     return Ok(reader.frame().expect("completed frame").to_vec());
                 }
             }

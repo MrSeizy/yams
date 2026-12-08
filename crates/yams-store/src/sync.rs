@@ -1253,23 +1253,22 @@ fn upsert_page(
         ],
     )?;
     update_supersession(transaction, planned)?;
+    let mut insert_chunk = transaction.prepare(
+        "INSERT INTO chunks(path, ordinal, text, embed_text, vector_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut insert_fts =
+        transaction.prepare("INSERT INTO chunks_fts(rowid, text) VALUES (?1, ?2)")?;
     for chunk in &page.chunks {
-        transaction.execute(
-            "INSERT INTO chunks(path, ordinal, text, embed_text, vector_hash) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                planned.path,
-                i64::from(chunk.ordinal),
-                chunk.text,
-                chunk.embed_text,
-                chunk.vector_key.to_string(),
-            ],
-        )?;
+        insert_chunk.execute(params![
+            planned.path,
+            i64::from(chunk.ordinal),
+            chunk.text,
+            chunk.embed_text,
+            chunk.vector_key.to_string(),
+        ])?;
         let rowid = transaction.last_insert_rowid();
-        transaction.execute(
-            "INSERT INTO chunks_fts(rowid, text) VALUES (?1, ?2)",
-            params![rowid, chunk.text],
-        )?;
+        insert_fts.execute(params![rowid, chunk.text])?;
     }
     Ok(())
 }

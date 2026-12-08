@@ -13,10 +13,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
+use rustix::fs::{self as rfs, FileType, Mode, OFlags};
 use thiserror::Error;
 
+use crate::schema::SCHEMA_VERSION;
 use crate::secure::appended_name;
 use crate::{
     StoreHome, SyncError, SyncMode, SyncReport, VectorCache, VectorError, VectorKey,
@@ -25,6 +28,7 @@ use crate::{
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 const MAX_QUARANTINES: usize = 20;
+const READ_ONLY_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A validated, read-only view of one Rust project index.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -442,8 +446,16 @@ pub fn gc(home: &StoreHome) -> Result<crate::SweepReport, ManagementError> {
     // check is simply left to the next run, and one removed after it reaches
     // cached_keys' own existence re-check, which yields an empty initial
     // snapshot.  No key is ever eligible on the strength of this check alone.
-    if !home.vectors_path().exists() {
-        return Ok(crate::SweepReport::default());
+    match fs::symlink_metadata(home.vectors_path()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(crate::SweepReport::default());
+        }
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) | Err(_) => {
+            return Err(ManagementError::UnsafeIndexPath {
+                path: home.vectors_path(),
+            });
+        }
     }
     let lease = VectorMutationLease::acquire(home)?;
     gc_under_lease(home, lease)
@@ -496,26 +508,20 @@ pub(crate) fn gc_under_lease(
 /// Moves a corrupt existing vector cache aside, preserving all bytes.
 pub fn quarantine_vectors(home: &StoreHome) -> Result<PathBuf, ManagementError> {
     let path = home.vectors_path();
-    validate_index_path(&path).map_err(|error| match error {
-        ManagementError::MissingIndex { .. } => {
-            ManagementError::MissingVectorCache { path: path.clone() }
+    let header_corrupt = match validate_index_path(&path) {
+        Ok(()) => false,
+        Err(ManagementError::NotSqlite { .. }) => true,
+        Err(ManagementError::MissingIndex { .. }) => {
+            return Err(ManagementError::MissingVectorCache { path });
         }
-        other => other,
-    })?;
-    if open_vectors_read_only(&path)
-        .and_then(|connection| {
-            connection
-                .query_row("SELECT count(*) FROM vectors", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(|source| ManagementError::VectorDatabase {
-                    path: path.clone(),
-                    source,
-                })
-        })
-        .is_ok()
-    {
-        return Err(ManagementError::VectorCacheNotCorrupt { path });
+        Err(other) => return Err(other),
+    };
+    if !header_corrupt {
+        match probe_vectors_health(&path) {
+            Ok(()) => return Err(ManagementError::VectorCacheNotCorrupt { path }),
+            Err(error) if is_confirmed_vector_corruption(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
     for ordinal in 0..MAX_QUARANTINES {
         let suffix = if ordinal == 0 {
@@ -542,17 +548,60 @@ pub fn quarantine_vectors(home: &StoreHome) -> Result<PathBuf, ManagementError> 
         }
         for suffix in ["-wal", "-shm", "-journal"] {
             let sidecar = PathBuf::from(appended_name(path.as_os_str(), suffix));
-            if sidecar.exists() {
+            if fs::symlink_metadata(&sidecar).is_ok() {
                 let moved = PathBuf::from(appended_name(destination.as_os_str(), suffix));
-                fs::rename(&sidecar, moved).map_err(|source| ManagementError::Quarantine {
-                    path: sidecar,
-                    source,
-                })?;
+                match yams_fs::rename_exclusive(&sidecar, &moved) {
+                    Ok(()) => {}
+                    Err(yams_fs::RenameError::Io { source, .. })
+                        if source.kind() == io::ErrorKind::NotFound => {}
+                    Err(yams_fs::RenameError::Io { source, .. }) => {
+                        return Err(ManagementError::Quarantine {
+                            path: sidecar,
+                            source,
+                        });
+                    }
+                    Err(error) => {
+                        return Err(ManagementError::Quarantine {
+                            path: sidecar,
+                            source: io::Error::new(io::ErrorKind::InvalidInput, error),
+                        });
+                    }
+                }
             }
         }
         return Ok(destination);
     }
     Err(ManagementError::QuarantineLimit { path })
+}
+
+fn probe_vectors_health(path: &Path) -> Result<(), ManagementError> {
+    let connection = open_vectors_read_only(path)?;
+    connection
+        .query_row("SELECT count(*) FROM vectors", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(|source| ManagementError::VectorDatabase {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(())
+}
+
+fn is_confirmed_vector_corruption(error: &ManagementError) -> bool {
+    match error {
+        ManagementError::NotSqlite { .. } => true,
+        ManagementError::VectorDatabase { source, .. } => match source {
+            rusqlite::Error::SqliteFailure(ffi, _) => matches!(
+                ffi.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::SchemaChanged
+            ),
+            rusqlite::Error::SqlInputError { .. }
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::InvalidColumnName(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn index_paths(home: &StoreHome) -> Result<Vec<PathBuf>, ManagementError> {
@@ -583,8 +632,13 @@ fn index_paths(home: &StoreHome) -> Result<Vec<PathBuf>, ManagementError> {
 }
 
 fn validate_index_path(path: &Path) -> Result<(), ManagementError> {
-    let metadata = fs::symlink_metadata(path).map_err(|source| {
-        if source.kind() == io::ErrorKind::NotFound {
+    let fd = rfs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        if error == rustix::io::Errno::NOENT {
             ManagementError::MissingIndex {
                 path: path.to_path_buf(),
             }
@@ -594,22 +648,31 @@ fn validate_index_path(path: &Path) -> Result<(), ManagementError> {
             }
         }
     })?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+    let stat = rfs::fstat(&fd).map_err(|_| ManagementError::UnsafeIndexPath {
+        path: path.to_path_buf(),
+    })?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(ManagementError::UnsafeIndexPath {
             path: path.to_path_buf(),
         });
     }
-    let mut header = [0; SQLITE_HEADER.len()];
-    let mut file = fs::File::open(path).map_err(|_| ManagementError::UnsafeIndexPath {
-        path: path.to_path_buf(),
-    })?;
+    let mut file = fs::File::from(fd);
+    let mut header = [0_u8; SQLITE_HEADER.len()];
+    let mut filled = 0;
     use std::io::Read;
-    let length = file
-        .read(&mut header)
-        .map_err(|_| ManagementError::UnsafeIndexPath {
-            path: path.to_path_buf(),
-        })?;
-    if length == SQLITE_HEADER.len() && header != SQLITE_HEADER {
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                return Err(ManagementError::UnsafeIndexPath {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+    }
+    if filled > 0 && (filled < SQLITE_HEADER.len() || header != SQLITE_HEADER) {
         return Err(ManagementError::NotSqlite {
             path: path.to_path_buf(),
         });
@@ -642,7 +705,7 @@ fn resolve_parent_without_following_file(path: &Path) -> Result<PathBuf, Managem
 fn reject_sidecars(path: &Path) -> Result<(), ManagementError> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = PathBuf::from(appended_name(path.as_os_str(), suffix));
-        if sidecar.exists() {
+        if fs::symlink_metadata(&sidecar).is_ok() {
             return Err(ManagementError::UnsafeSidecar { path: sidecar });
         }
     }
@@ -650,32 +713,33 @@ fn reject_sidecars(path: &Path) -> Result<(), ManagementError> {
 }
 
 fn read_inventory(connection: &Connection, path: &Path) -> Result<IndexInventory, ManagementError> {
-    let root = connection
-        .query_row("SELECT root FROM metadata WHERE singleton = 1", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(|source| ManagementError::Database {
-            operation: "read project root metadata",
-            path: path.to_path_buf(),
-            source,
-        })?
-        .map(PathBuf::from);
-    let generation = connection
+    let (root, generation, schema_version) = connection
         .query_row(
-            "SELECT generation FROM metadata WHERE singleton = 1",
+            "SELECT root, generation, schema_version FROM metadata WHERE singleton = 1",
             [],
-            |row| row.get::<_, i64>(0),
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(|source| ManagementError::Database {
-            operation: "read project generation metadata",
+            operation: "read project metadata",
             path: path.to_path_buf(),
             source,
         })?
         .ok_or_else(|| ManagementError::InvalidMetadata {
             path: path.to_path_buf(),
         })?;
+    if !(1..=i64::from(SCHEMA_VERSION)).contains(&schema_version) {
+        return Err(ManagementError::InvalidMetadata {
+            path: path.to_path_buf(),
+        });
+    }
+    let root = root.map(PathBuf::from);
     let pages = count(connection, "docs", path)?;
     let chunks = count(connection, "chunks", path)?;
     let bytes = fs::metadata(path)
@@ -731,8 +795,9 @@ fn live_keys(home: &StoreHome) -> Result<BTreeSet<VectorKey>, ManagementError> {
 }
 
 fn cached_keys(home: &StoreHome) -> Result<BTreeSet<VectorKey>, ManagementError> {
-    if !home.vectors_path().exists() {
-        return Ok(BTreeSet::new());
+    match fs::symlink_metadata(home.vectors_path()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Ok(_) | Err(_) => {}
     }
     let connection = open_vectors_read_only(&home.vectors_path())?;
     let mut statement = connection
@@ -783,6 +848,12 @@ fn open_vectors_read_only(path: &Path) -> Result<Connection, ManagementError> {
             source,
         }
     })?;
+    connection
+        .busy_timeout(READ_ONLY_BUSY_TIMEOUT)
+        .map_err(|source| ManagementError::VectorDatabase {
+            path: path.to_path_buf(),
+            source,
+        })?;
     Ok(connection)
 }
 

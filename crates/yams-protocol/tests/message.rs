@@ -1,6 +1,7 @@
 use yams_protocol::{
     Accepted, Completed, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-    Message, PROTOCOL_VERSION, Rejected, Request, decode_request, decode_response, encode,
+    Message, PROTOCOL_VERSION, Rejected, Request, ServiceOperation, decode_request,
+    decode_response, encode,
 };
 
 #[test]
@@ -280,7 +281,7 @@ fn constructors_are_validated_before_encoding() {
     assert_eq!(
         encode(&escaping_request),
         Err(yams_protocol::ProtocolError::FrameTooLarge {
-            declared: 25_265_055,
+            declared: 50_332_830,
             limit: MAX_REQUEST_BYTES,
         })
     );
@@ -369,4 +370,23 @@ fn debug_output_redacts_all_peer_controlled_values() {
             );
         }
     }
+}
+
+#[test]
+fn write_after_the_separator_is_query_text_not_a_refusal() {
+    let operation = ServiceOperation::from_argv(&["--".into(), "--write".into()])
+        .expect("--write after -- is positional query text");
+    assert_eq!(operation.query, "--write");
+}
+
+#[test]
+fn write_before_the_separator_is_refused() {
+    assert!(ServiceOperation::from_argv(&["--write".into()]).is_none());
+}
+
+#[test]
+fn multiple_positional_query_arguments_join_with_spaces() {
+    let operation = ServiceOperation::from_argv(&["alpha".into(), "beta".into()])
+        .expect("positional arguments are query text");
+    assert_eq!(operation.query, "alpha beta");
 }

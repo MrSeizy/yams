@@ -194,12 +194,38 @@ pub fn dense_rank(
     query: &[f32],
     candidates: &[DenseCandidate<'_>],
 ) -> Result<Vec<DenseRankedPage>, RankError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if query.len() != candidates[0].vector.len() {
+        return Err(RankError::DimensionMismatch {
+            left: query.len(),
+            right: candidates[0].vector.len(),
+        });
+    }
+    let query_norm = checked_squared_norm(query, VectorSide::Left)?.sqrt();
     let mut chunks = candidates
         .iter()
         .map(|candidate| {
+            if query.len() != candidate.vector.len() {
+                return Err(RankError::DimensionMismatch {
+                    left: query.len(),
+                    right: candidate.vector.len(),
+                });
+            }
+            let candidate_norm = checked_squared_norm(candidate.vector, VectorSide::Right)?.sqrt();
+            let dot = query
+                .iter()
+                .zip(candidate.vector)
+                .map(|(left, right)| f64::from(*left) * f64::from(*right))
+                .sum::<f64>();
+            let score = dot / (query_norm * candidate_norm);
+            if !score.is_finite() {
+                return Err(RankError::NonFiniteScore);
+            }
             Ok(ScoredChunk {
                 id: candidate.id.clone(),
-                score: cosine(query, candidate.vector)?,
+                score: score.clamp(-1.0, 1.0),
             })
         })
         .collect::<Result<Vec<_>, RankError>>()?;

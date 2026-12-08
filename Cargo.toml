@@ -21,6 +21,7 @@ repository = "https://github.com/PonchoPig/yams"
 
 [workspace.dependencies]
 assert_cmd = "2.2.2"
+chrono = "0.4.45"
 clap = { version = "4.6.6", features = ["derive"] }
 fastembed = { version = "=5.17.4", default-features = false, features = [
     "hf-hub-rustls-tls",

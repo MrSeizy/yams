@@ -7,7 +7,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, Stat};
 use rustix::io::Errno;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -22,21 +22,9 @@ use crate::schema::{
     validate_update_request,
 };
 
-const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::DIRECTORY);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
-const TEMP_FLAGS: OFlags = OFlags::WRONLY
-    .union(OFlags::CREATE)
-    .union(OFlags::EXCL)
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK);
+use yams_fs::{
+    CREATE_WRITE_ONLY_FLAGS as TEMP_FLAGS, DIRECTORY_FLAGS, READ_ONLY_FILE_FLAGS as FILE_FLAGS,
+};
 const PAGES_NAME: &str = "pages";
 const INDEX_NAME: &str = "INDEX.md";
 const TEMP_ATTEMPTS: u64 = 128;
@@ -258,10 +246,6 @@ fn write_json_with_hooks(
         Ok(pages) => pages,
         Err(error) => return WriteResult::operational(error, "inspect the pages directory"),
     };
-    let existing = match pages.page_slugs(&guard, hooks) {
-        Ok(existing) => existing,
-        Err(error) => return WriteResult::operational(error, "inspect the pages directory"),
-    };
 
     match request {
         Request::Supersede(request) => {
@@ -272,12 +256,28 @@ fn write_json_with_hooks(
             }
             result
         }
-        Request::Create { request, rendered } => locked_create(
-            corpus, &guard, &pages, existing, &digest, &request, &rendered, hooks,
-        ),
-        Request::Update(request) => locked_update(
-            corpus, &guard, &pages, existing, &digest, &request, today, hooks,
-        ),
+        Request::Create { request, rendered } => {
+            let existing = match pages.page_slugs(&guard, hooks) {
+                Ok(existing) => existing,
+                Err(error) => {
+                    return WriteResult::operational(error, "inspect the pages directory");
+                }
+            };
+            locked_create(
+                corpus, &guard, &pages, existing, &digest, &request, &rendered, hooks,
+            )
+        }
+        Request::Update(request) => {
+            let existing = match pages.page_slugs(&guard, hooks) {
+                Ok(existing) => existing,
+                Err(error) => {
+                    return WriteResult::operational(error, "inspect the pages directory");
+                }
+            };
+            locked_update(
+                corpus, &guard, &pages, existing, &digest, &request, today, hooks,
+            )
+        }
     }
 }
 
@@ -811,10 +811,26 @@ impl PinnedPages {
                 path.display()
             ));
         }
+        if opened.size > crate::MAX_STORED_FILE_BYTES {
+            return Err(format!(
+                "unsafe wiki object at {}: page exceeds maximum readable size of {} bytes",
+                path.display(),
+                crate::MAX_STORED_FILE_BYTES
+            ));
+        }
         let mut file = File::from(fd);
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        file.by_ref()
+            .take(crate::MAX_STORED_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        if bytes.len() as u64 > crate::MAX_STORED_FILE_BYTES {
+            return Err(format!(
+                "unsafe wiki object at {}: page exceeds maximum readable size of {} bytes",
+                path.display(),
+                crate::MAX_STORED_FILE_BYTES
+            ));
+        }
         let descriptor = descriptor_state(&file, &path, "reinspect page descriptor")?;
         let named = self.named_state(name)?.ok_or_else(|| {
             format!(

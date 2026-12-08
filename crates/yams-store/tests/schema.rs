@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use yams_store::{
     EmbeddingScheme, EmbeddingSchemeError, PathKind, SCHEMA_VERSION, StoreError, StoreHome,
-    open_project, open_vectors, path_as_utf8, read_embedding_scheme, write_embedding_scheme,
+    open_project, open_vectors, open_vectors_for_search, path_as_utf8, read_embedding_scheme,
+    write_embedding_scheme,
 };
 
 fn database_path(connection: &Connection) -> PathBuf {
@@ -1688,4 +1689,153 @@ fn existing_public_store_directory_is_refused() {
         Err(StoreError::UnsafeStoreDirectory { .. })
     ));
     assert!(!home.vectors_path().exists());
+}
+
+#[test]
+fn search_open_initializes_an_empty_cache_and_reopens_a_cleanly_closed_wal_cache() {
+    let tmp = tempdir().unwrap();
+    let home = StoreHome::new(tmp.path().join("state"));
+
+    let connection = open_vectors_for_search(&home).unwrap();
+    let journal: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal, "wal");
+    drop(connection);
+
+    // The last close checkpoints and removes the WAL sidecars; reopening that
+    // cleanly closed cache must succeed without writer initialization.
+    let path = home.vectors_path();
+    assert!(!sidecar_path(&path, "-wal").exists());
+    assert!(!sidecar_path(&path, "-shm").exists());
+    let reopened = open_vectors_for_search(&home).unwrap();
+    let rows: i64 = reopened
+        .query_row("SELECT count(*) FROM vectors", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn search_open_succeeds_while_a_writer_holds_active_wal_frames() {
+    let tmp = tempdir().unwrap();
+    let home = StoreHome::new(tmp.path().join("state"));
+    let writer = open_vectors(&home).unwrap();
+    writer
+        .execute(
+            "INSERT INTO vectors(hash, model_signature, dimensions, bytes) \
+             VALUES ('key', 'model-v1', 2, X'0000000000000000')",
+            [],
+        )
+        .unwrap();
+    let path = home.vectors_path();
+    assert!(
+        std::fs::metadata(sidecar_path(&path, "-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert!(sidecar_path(&path, "-shm").exists());
+
+    let reader = open_vectors_for_search(&home).unwrap();
+    let rows: i64 = reader
+        .query_row("SELECT count(*) FROM vectors", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    drop(reader);
+    drop(writer);
+}
+
+fn prepare_closed_cache(home: &StoreHome) -> PathBuf {
+    let connection = open_vectors(home).unwrap();
+    drop(connection);
+    home.vectors_path()
+}
+
+#[cfg(unix)]
+#[test]
+fn search_open_refuses_symlinked_wal_and_shm_sidecars() {
+    for suffix in ["-wal", "-shm"] {
+        let tmp = tempdir().unwrap();
+        let home = StoreHome::new(tmp.path().join("state"));
+        let path = prepare_closed_cache(&home);
+        let target = tmp.path().join("target");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, sidecar_path(&path, suffix)).unwrap();
+
+        assert!(matches!(
+            open_vectors_for_search(&home),
+            Err(StoreError::UnsafeSidecar { .. })
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn search_open_refuses_group_or_world_readable_sidecars() {
+    for suffix in ["-wal", "-shm"] {
+        let tmp = tempdir().unwrap();
+        let home = StoreHome::new(tmp.path().join("state"));
+        let path = prepare_closed_cache(&home);
+        let sidecar = sidecar_path(&path, suffix);
+        std::fs::write(&sidecar, b"").unwrap();
+        set_mode(&sidecar, 0o644);
+
+        assert!(matches!(
+            open_vectors_for_search(&home),
+            Err(StoreError::UnsafeSidecar { .. })
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn search_open_refuses_a_rollback_journal_sidecar() {
+    let tmp = tempdir().unwrap();
+    let home = StoreHome::new(tmp.path().join("state"));
+    let path = prepare_closed_cache(&home);
+    let journal = sidecar_path(&path, "-journal");
+    std::fs::write(&journal, b"").unwrap();
+    set_mode(&journal, 0o600);
+
+    assert!(matches!(
+        open_vectors_for_search(&home),
+        Err(StoreError::UnsafeSidecar { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn search_open_refuses_a_non_empty_wal_without_shm() {
+    let tmp = tempdir().unwrap();
+    let home = StoreHome::new(tmp.path().join("state"));
+    let path = prepare_closed_cache(&home);
+    let wal = sidecar_path(&path, "-wal");
+    std::fs::write(&wal, b"crash residue").unwrap();
+    set_mode(&wal, 0o600);
+
+    assert!(matches!(
+        open_vectors_for_search(&home),
+        Err(StoreError::UnsafeSidecar { .. })
+    ));
+}
+
+#[test]
+fn search_open_refuses_a_delete_mode_vector_cache() {
+    let tmp = tempdir().unwrap();
+    let home = StoreHome::new(tmp.path().join("state"));
+    let path = prepare_closed_cache(&home);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conversion = Connection::open_with_flags(path.canonicalize().unwrap(), flags).unwrap();
+    let mode: String = conversion
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(conversion);
+
+    assert!(matches!(
+        open_vectors_for_search(&home),
+        Err(StoreError::UnexpectedJournalMode { .. })
+    ));
 }
